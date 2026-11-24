@@ -441,18 +441,6 @@ export default class UsersController {
         .delete()
 
       await db
-        .from('chat_room_members')
-        .useTransaction(trx)
-        .where('user_id', user.id)
-        .delete()
-
-      await db
-        .from('chat_messages')
-        .useTransaction(trx)
-        .where('sender_id', user.id)
-        .delete()
-
-      await db
         .from('staff_attendance_edit_requests')
         .useTransaction(trx)
         .where('requested_by', user.id)

@@ -658,6 +658,23 @@ export default class NonLectureTemplatesController {
         }
       }
 
+      // The same row may be logged again for another batch, but not twice for the same batch on one date
+      const logBatch = String(body.batch_name || body.batchName || '').trim()
+      if (coveredRows.length) {
+        const sameDay = await NonLectureLog.query().where('template_id', template.id).where('date', finalDate)
+        const clash = sameDay.find(
+          (l) =>
+            (l.batchName || '').trim().toLowerCase() === logBatch.toLowerCase() &&
+            (l.rowIds || []).some((id) => coveredRows.some((r) => r.id === Number(id)))
+        )
+        if (clash) {
+          return response.badRequest({
+            success: false,
+            message: `This was already logged${logBatch ? ` for ${logBatch}` : ''} on this date. Choose another batch or date.`,
+          })
+        }
+      }
+
       const assignmentIdInput = body.assignment_id || body.assignmentId
       let assignmentId: number | null = null
       if (assignmentIdInput) {

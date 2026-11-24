@@ -39,7 +39,6 @@ import BatchesController from '#controllers/BatchesController'
 import LessonPlanController from '#controllers/lesson_plans_controller'
 import DailyDiaryController from '#controllers/daily_diaries_controller'
 import DiaryLogPermissionsController from '#controllers/diary_log_permissions_controller'
-import ChatController from '#controllers/ChatController'
 import StaffConfigurationsController from '#controllers/StaffConfigurationsController'
 import DeadStocksController from '#controllers/dead_stocks_controller'
 import DeadStockTransactionsController from '#controllers/dead_stock_transactions_controller'
@@ -569,16 +568,6 @@ router
 
     // View attendance
     router.get('staff-attendance/:staff_id', [StaffAttendanceController, 'getStaffAttendance'])
-
-    // Internal Messaging Feature
-    router.get('/chat/colleagues', [ChatController, 'indexColleagues'])
-    router.get('/chat/rooms', [ChatController, 'indexRooms'])
-    router.post('/chat/rooms', [ChatController, 'createRoom'])
-    router.get('/chat/rooms/:id/messages', [ChatController, 'indexMessages'])
-    router.post('/chat/rooms/:id/messages', [ChatController, 'createMessage'])
-    router.post('/chat/rooms/:id/members', [ChatController, 'addMembers'])
-    router.delete('/chat/rooms/:id/members/:userId', [ChatController, 'removeMember'])
-    router.post('/chat/rooms/:id/read', [ChatController, 'markRead'])
 
     // Dead Stock Management
     router.get('dead-stocks', [DeadStocksController, 'index'])

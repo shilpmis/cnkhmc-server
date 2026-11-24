@@ -67,6 +67,24 @@ export default class StaffController {
         })
       }
 
+      // Search runs in the database so it covers every page, not only the page on screen
+      const search = String(ctx.request.input('search', '') || '').trim()
+      if (search) {
+        const like = '%' + search.replace(/[\\%_]/g, '\\$&') + '%'
+        staffQuery.where((q) => {
+          q.whereRaw("CONCAT_WS(' ', staff.first_name, staff.middle_name, staff.last_name) LIKE ?", [like])
+            .orWhereRaw("CONCAT_WS(' ', staff.first_name, staff.last_name) LIKE ?", [like])
+            .orWhere('staff.mobile_number', 'like', like)
+            .orWhere('staff.employee_code', 'like', like)
+            .orWhere('staff.email', 'like', like)
+        })
+      }
+
+      // Gender and designation (role) filters, also in the database so they cover every page
+      const genderFilter = String(ctx.request.input('gender', '') || '').trim()
+      if (genderFilter && genderFilter !== 'All') staffQuery.where('staff.gender', genderFilter)
+      const designationFilter = String(ctx.request.input('designation', '') || '').trim()
+
       // Join and filter based on type
       if (type === 'teaching') {
         staffQuery
@@ -158,6 +176,9 @@ export default class StaffController {
             'sm.working_hours as working_hours',
           ])
       }
+
+      // Every branch above joins staff_role_master as sm, so the designation is its role name
+      if (designationFilter && designationFilter !== 'All') staffQuery.where('sm.role', designationFilter)
 
       let staff
       if (alldata) {
@@ -426,16 +447,6 @@ export default class StaffController {
           .from('leave_logs')
           .useTransaction(trx)
           .whereIn('performed_by', userIds)
-          .delete()
-        await db
-          .from('chat_room_members')
-          .useTransaction(trx)
-          .whereIn('user_id', userIds)
-          .delete()
-        await db
-          .from('chat_messages')
-          .useTransaction(trx)
-          .whereIn('sender_id', userIds)
           .delete()
         await db
           .from('users')

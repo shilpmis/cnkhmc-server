@@ -31,6 +31,10 @@ export default class DailyDiary extends Base {
   @column()
   declare attendance: string | null
 
+  /** Batch the lecture was taught to (practical batches); null for the whole class */
+  @column({ columnName: 'batch_name', serializeAs: 'batchName' })
+  declare batchName: string | null
+
   @column({ columnName: 'staff_enrollment_id' })
   declare staffEnrollmentId: number
 

@@ -100,6 +100,8 @@ export const LEGACY_WRITE_ROLES: Partial<Record<ModuleId, number[]>> = {
   DeadStock: [1, 2, 3, 4, 5, 6, 8, 9, 10, 11],
   Department: [1, 2, 3, 4, 5, 6, 8, 9, 10, 11],
   Admission: [1, 2, 4, 5, 8, 11],
+  // ADMIN, PRINCIPAL, CLERK (the roles the timetable page is open to), SUPER_ADMIN, DEVELOPER
+  Timetable: [1, 2, 4, 8, 11],
   Attendance: [1, 2, 3, 5, 6, 8, 9, 10, 11],
 }
 
@@ -170,6 +172,13 @@ class AccessControl {
     if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') return null // reads are not enforced here
 
     const p = path.toLowerCase().replace(/^\/api\/v1/, '')
+
+    // Timetable: every write (edit, create, delete, term changes, auto-generate) needs the Timetable
+    // permission. The two POST endpoints that only check data are reads.
+    if (/^\/timetable(\/|$)/.test(p)) {
+      if (/^\/timetable\/(hours-check|verify\/)/.test(p)) return null
+      return { module: 'Timetable', action: m === 'DELETE' ? 'delete' : m === 'POST' ? 'create' : 'update' }
+    }
     // Exports and searches that use POST only read data; everything else follows the HTTP method
     const action = /(export|search|filter)/.test(p)
       ? 'read'

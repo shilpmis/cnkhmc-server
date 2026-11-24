@@ -15,8 +15,13 @@ import Access from '#services/access_control'
 import {
   buildPlanPdfDefinition,
   buildPlanWorkbook,
+  batchesOfPlan,
+  coverageByRow,
+  hoursByBatch,
+  isWholeClassBatch,
   parsePlanWorksheet,
   recalculateProgress,
+  rowCoveredForAll,
   toTeachingHours,
   type PlanDocumentInput,
 } from '#services/non_lecture_plan'
@@ -123,6 +128,9 @@ export default class NonLecturePlansController {
       .orderBy('topic_order', 'asc')
       .preload('rows', (q) => q.orderBy('row_order', 'asc'))
     const logs = await NonLectureLog.query().where('template_id', template.id)
+    const batches = await batchesOfPlan(template, logs)
+    const coverage = coverageByRow(logs, batches)
+    const key = (name: string) => name.trim().toLowerCase()
 
     let totalRows = 0
     let coveredRows = 0
@@ -134,10 +142,21 @@ export default class NonLecturePlansController {
           ...row.serialize(),
           covered_count: covering.length,
           covered_batches: [...new Set(covering.map((l) => l.batchName).filter(Boolean))],
+          // which batches have had this row, and when
+          batch_status: batches.map((b) => {
+            const own = covering.filter((l) => isWholeClassBatch(l.batchName) || key(String(l.batchName)) === key(b))
+            const ownDates = own.map((l) => String(l.date).slice(0, 10)).sort()
+            return { batch: b, covered: own.length > 0, dates: ownDates }
+          }),
+          fully_covered: rowCoveredForAll(coverage.get(row.id), batches),
           last_covered_on: dates.length ? dates[dates.length - 1] : null,
         }
       })
-      const covered = rows.filter((r) => r.covered_count > 0).length
+      const covered = rows.filter((r) => r.fully_covered).length
+      const topicHours = hoursByBatch(
+        logs.filter((l) => l.topicId === topic.id),
+        batches
+      )
       totalRows += rows.length
       coveredRows += covered
       const requiredHours = rows.length ? topic.rows.reduce((s, r) => s + Number(r.requiredHours || 0), 0) : Number(topic.hours)
@@ -150,6 +169,7 @@ export default class NonLecturePlansController {
         required_hours: requiredHours,
         logged_hours: Number(topic.completedHours || 0),
         is_completed: topic.isCompleted,
+        batch_progress: batches.map((b) => ({ batch: b, hours: Math.round((topicHours.get(key(b)) || 0) * 100) / 100 })),
         rows_total: rows.length,
         rows_covered: covered,
         percent: rows.length ? Math.round((covered / rows.length) * 100) : requiredHours > 0 ? Math.min(100, Math.round((Number(topic.completedHours || 0) / requiredHours) * 100)) : 0,
@@ -175,6 +195,7 @@ export default class NonLecturePlansController {
         teachers: await this.teacherNames(template.id),
       },
       topics: topicViews,
+      batches,
       summary: {
         topics: topicViews.length,
         topics_completed: topicViews.filter((t) => t.is_completed).length,
@@ -212,10 +233,19 @@ export default class NonLecturePlansController {
       )
       if (!visible.length) continue
       const logs = await NonLectureLog.query().where('template_id', template.id)
-      const covered = [...new Set(logs.flatMap((l) => (l.rowIds || []).map(Number)))]
+      // Rows covered, kept per batch: a row logged for one batch is still open for the others
+      const batches = await batchesOfPlan(template, logs)
+      const coverage = coverageByRow(logs, batches)
+      const coveredByBatch: Record<string, number[]> = {}
+      for (const b of batches) {
+        coveredByBatch[b] = [...coverage.entries()].filter(([, set]) => set.has(b.trim().toLowerCase())).map(([id]) => id)
+      }
+      const covered = [...coverage.entries()].filter(([, set]) => set.size > 0).map(([id]) => id)
       data.push({
         template_id: template.id,
         batch_name: 'All',
+        batches,
+        covered_by_batch: coveredByBatch,
         covered_row_ids: covered,
         template: {
           id: template.id,
@@ -498,6 +528,20 @@ export default class NonLecturePlansController {
     if (topicId) topicsQuery.where('id', topicId)
     const topics = await topicsQuery
 
+    // when each batch was taught a row, so the export shows the same topic taught on different dates
+    const planLogs = await NonLectureLog.query().where('template_id', template.id).orderBy('date', 'asc')
+    const taughtOn = (rowId: number) => {
+      const byBatch = new Map<string, string[]>()
+      for (const l of planLogs) {
+        if (!(l.rowIds || []).map(Number).includes(rowId)) continue
+        const batch = isWholeClassBatch(l.batchName) ? 'Whole class' : String(l.batchName).trim()
+        const dates = byBatch.get(batch) || []
+        dates.push(String(l.date).slice(0, 10))
+        byBatch.set(batch, dates)
+      }
+      return [...byBatch.entries()].map(([b, d]) => b + ': ' + d.join(', ')).join('; ')
+    }
+
     const input: PlanDocumentInput = {
       heading: this.headingFor(template),
       lessonPlanNumber: lpNumber ? String(lpNumber) : null,
@@ -519,6 +563,7 @@ export default class NonLecturePlansController {
               tlMm: r.tlMm,
               assessment: r.assessment,
               integration: r.integration,
+              taught: taughtOn(r.id),
             })),
         }))
         .filter((t) => !lpNumber || t.rows.length > 0),

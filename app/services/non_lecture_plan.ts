@@ -2,6 +2,9 @@ import ExcelJS from 'exceljs'
 import NonLectureTemplateTopic from '#models/non_lecture_template_topic'
 import NonLecturePlanRow from '#models/non_lecture_plan_row'
 import NonLectureLog from '#models/non_lecture_log'
+import NonLectureTemplate from '#models/non_lecture_template'
+import NonLectureTeacherAssignment from '#models/non_lecture_teacher_assignment'
+import db from '@adonisjs/lucid/services/db'
 
 /**
  * Non-lecture lesson plan: the sheet layout, reading it, writing it, and keeping progress.
@@ -9,8 +12,8 @@ import NonLectureLog from '#models/non_lecture_log'
  * Sheet layout (one block per topic):
  *   <Subject> (<Class> <Year>) Non-Lecture Lesson Plan Number :- <n>  Date:- <date>  Teacher Name : <name>
  *   Topic : <topic>
- *   Sl. No. | Competency | Miller's Level | Content | SLO / Outcome | Bloom's Domain / Guilbert's Level |
- *   Priority | T-L Methods / Media | Formative Assessment | Integration
+ *   Sl. No | Domain of Competency | Subject Area | Millers Level | SLO | Blooms Domain/ Guilbert's Level |
+ *   Priority | T-L Methods | Formative Assessment | Integration
  *   <rows...>
  */
 
@@ -22,14 +25,14 @@ export interface PlanHead {
 
 /** The heads, in sheet order. */
 export const PLAN_HEADS: PlanHead[] = [
-  { key: 'slNo', label: 'Sl. No.', width: 8 },
-  { key: 'competency', label: 'Competency', width: 24 },
-  { key: 'miller', label: "Miller's Level", width: 14 },
-  { key: 'content', label: 'Content', width: 34 },
-  { key: 'outcome', label: 'SLO / Outcome', width: 30 },
-  { key: 'bloom', label: "Bloom's Domain / Guilbert's Level", width: 22 },
+  { key: 'slNo', label: 'Sl. No', width: 8 },
+  { key: 'competency', label: 'Domain of Competency', width: 24 },
+  { key: 'content', label: 'Subject Area', width: 34 },
+  { key: 'miller', label: 'Millers Level', width: 14 },
+  { key: 'outcome', label: 'SLO', width: 30 },
+  { key: 'bloom', label: "Blooms Domain/ Guilbert's Level", width: 22 },
   { key: 'priority', label: 'Priority', width: 12 },
-  { key: 'tlMm', label: 'T-L Methods / Media', width: 22 },
+  { key: 'tlMm', label: 'T-L Methods', width: 22 },
   { key: 'assessment', label: 'Formative Assessment', width: 22 },
   { key: 'integration', label: 'Integration', width: 20 },
 ]
@@ -84,7 +87,7 @@ export function headKeyFor(heading: string): keyof PlanRowInput | 'hours' | null
   if (['slno', 'sino', 'srno', 'sno', 'code'].includes(c)) return 'slNo'
   if (c.includes('competency')) return 'competency'
   if (c.includes('miller')) return 'miller'
-  if (c.includes('content')) return 'content'
+  if (c.includes('content') || c.includes('subjectarea') || c === 'subject' || c === 'topicarea') return 'content'
   if (c.includes('slo') || c.includes('outcome') || c.includes('learningobjective')) return 'outcome'
   if (c.includes('bloom') || c.includes('guilbert')) return 'bloom'
   if (c.includes('priority')) return 'priority'
@@ -184,9 +187,6 @@ export function parsePlanWorksheet(ws: ExcelJS.Worksheet): ParsedPlan {
         current = { title: `Topic ${topics.length + 1}`, rows: [] }
         topics.push(current)
       }
-      if (!Object.values(columnMap).includes('hours')) {
-        warnings.push(`"${current.title}": no Hours column was found, so every row counts as 1 hour.`)
-      }
       continue
     }
 
@@ -218,7 +218,15 @@ export function parsePlanWorksheet(ws: ExcelJS.Worksheet): ParsedPlan {
 
 export interface PlanBlock {
   title: string
-  rows: Array<Partial<Record<keyof PlanRowInput, any>>>
+  /** `taught` (export only): when each batch was taught the row, e.g. "Batch A: 03 Mar 2026; Batch B: 05 Mar 2026" */
+  rows: Array<Partial<Record<keyof PlanRowInput | 'taught', any>>>
+}
+
+const TAUGHT_HEAD = { label: 'Taught (batch: date)', width: 26 }
+/** The sheet's heads, plus a trailing "Taught" column when the export carries batch dates. */
+const headsFor = (input: PlanDocumentInput) => {
+  const withTaught = input.topics.some((t) => t.rows.some((r) => r.taught))
+  return { withTaught, count: PLAN_HEADS.length + (withTaught ? 1 : 0) }
 }
 
 export interface PlanDocumentInput {
@@ -237,9 +245,19 @@ const titleLine = (input: PlanDocumentInput) =>
 export async function buildPlanWorkbook(input: PlanDocumentInput): Promise<ExcelJS.Workbook> {
   const wb = new ExcelJS.Workbook()
   const ws = wb.addWorksheet('Non-Lecture Lesson Plan', {
-    pageSetup: { orientation: 'landscape', paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
+    pageSetup: {
+      orientation: 'landscape',
+      paperSize: 9,
+      fitToPage: true,
+      fitToWidth: 1,
+      fitToHeight: 0,
+      margins: { left: 0.7, right: 0.7, top: 0.75, bottom: 0.75, header: 0.3, footer: 0.3 },
+    },
+    views: [{ zoomScale: 70, zoomScaleNormal: 70 }],
   })
+  const { withTaught, count: columnCount } = headsFor(input)
   PLAN_HEADS.forEach((h, i) => (ws.getColumn(i + 1).width = h.width))
+  if (withTaught) ws.getColumn(PLAN_HEADS.length + 1).width = TAUGHT_HEAD.width
 
   const border: Partial<ExcelJS.Borders> = {
     top: { style: 'thin' },
@@ -251,34 +269,40 @@ export async function buildPlanWorkbook(input: PlanDocumentInput): Promise<Excel
   const topics = input.topics.length ? input.topics : [{ title: '', rows: [] }]
 
   for (const topic of topics) {
-    ws.mergeCells(r, 1, r, PLAN_HEADS.length)
+    ws.mergeCells(r, 1, r, columnCount)
     const t = ws.getCell(r, 1)
     t.value = titleLine(input)
-    t.font = { bold: true, size: 12 }
+    t.font = { bold: true, size: 12, name: 'Calibri' }
     t.alignment = { vertical: 'middle', wrapText: true }
     t.border = border
-    ws.getRow(r).height = 34
+    ws.getRow(r).height = 33.95
     r++
 
-    ws.mergeCells(r, 1, r, PLAN_HEADS.length)
+    ws.mergeCells(r, 1, r, columnCount)
     const tp = ws.getCell(r, 1)
     tp.value = `Topic : ${topic.title}`
-    tp.font = { bold: true }
-    tp.border = border
+    tp.font = { bold: true, size: 11, name: 'Calibri' }
+    tp.border = { top: { style: 'thin' }, left: { style: 'thin' }, right: { style: 'thin' } }
     r++
 
     PLAN_HEADS.forEach((h, i) => {
       const c = ws.getCell(r, i + 1)
       c.value = h.label
-      c.font = { bold: true }
-      c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE5E7EB' } }
-      c.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true }
+      c.font = { bold: true, size: 12, name: 'Times New Roman', family: 1 }
+      c.alignment = { vertical: 'middle', wrapText: true }
       c.border = border
     })
-    ws.getRow(r).height = 32
+    if (withTaught) {
+      const c = ws.getCell(r, PLAN_HEADS.length + 1)
+      c.value = TAUGHT_HEAD.label
+      c.font = { bold: true, size: 12, name: 'Times New Roman', family: 1 }
+      c.alignment = { vertical: 'middle', wrapText: true }
+      c.border = border
+    }
+    ws.getRow(r).height = 31.5
     r++
 
-    const rows = topic.rows.length ? topic.rows : [{}, {}, {}, {}]
+    const rows = topic.rows
     rows.forEach((row, idx) => {
       PLAN_HEADS.forEach((h, i) => {
         const c = ws.getCell(r, i + 1)
@@ -287,6 +311,12 @@ export async function buildPlanWorkbook(input: PlanDocumentInput): Promise<Excel
         c.alignment = { vertical: 'top', wrapText: true }
         c.border = border
       })
+      if (withTaught) {
+        const c = ws.getCell(r, PLAN_HEADS.length + 1)
+        c.value = (row as any).taught ?? ''
+        c.alignment = { vertical: 'top', wrapText: true }
+        c.border = border
+      }
       r++
     })
     r++ // blank line between topics
@@ -298,19 +328,27 @@ export async function buildPlanWorkbook(input: PlanDocumentInput): Promise<Excel
 export function buildPlanPdfDefinition(input: PlanDocumentInput, logo?: string | null): any {
   const content: any[] = []
   const topics = input.topics.length ? input.topics : [{ title: '', rows: [] }]
+  const { withTaught } = headsFor(input)
 
   topics.forEach((topic, index) => {
     const body: any[][] = [
-      PLAN_HEADS.map((h) => ({ text: h.label, bold: true, fillColor: '#e5e7eb', alignment: 'center', fontSize: 8 })),
+      [...PLAN_HEADS.map((h) => h.label), ...(withTaught ? [TAUGHT_HEAD.label] : [])].map((label) => ({
+        text: label,
+        bold: true,
+        fillColor: '#e5e7eb',
+        alignment: 'center',
+        fontSize: 8,
+      })),
     ]
     const rows = topic.rows.length ? topic.rows : [{}, {}, {}, {}]
     rows.forEach((row, idx) => {
-      body.push(
-        PLAN_HEADS.map((h) => ({
+      body.push([
+        ...PLAN_HEADS.map((h) => ({
           text: String((row as any)[h.key] ?? (h.key === 'slNo' && topic.rows.length ? idx + 1 : '') ?? ''),
           fontSize: 8,
-        }))
-      )
+        })),
+        ...(withTaught ? [{ text: String((row as any).taught ?? ''), fontSize: 8 }] : []),
+      ])
     })
 
     if (index > 0) content.push({ text: '', pageBreak: 'before' })
@@ -320,7 +358,7 @@ export function buildPlanPdfDefinition(input: PlanDocumentInput, logo?: string |
     content.push({
       table: {
         headerRows: 1,
-        widths: PLAN_HEADS.map((h) => h.width * 2.4),
+        widths: [...PLAN_HEADS.map((h) => h.width * 2.4), ...(withTaught ? [TAUGHT_HEAD.width * 2.4] : [])],
         body,
       },
       layout: { hLineWidth: () => 0.5, vLineWidth: () => 0.5 },
@@ -338,17 +376,104 @@ export function buildPlanPdfDefinition(input: PlanDocumentInput, logo?: string |
 
 // ─────────────────────────── progress ───────────────────────────
 
+/** A log with no batch, or "All", was held for the whole class. */
+export const isWholeClassBatch = (name: string | null | undefined) => {
+  const key = String(name ?? '').trim().toLowerCase()
+  return key === '' || key === 'all'
+}
+const batchKey = (name: string) => name.trim().toLowerCase()
+
+/**
+ * The batches a non-lecture plan is conducted in: those of its teacher assignments, those the timetable
+ * runs for its subject and class, and any batch that has already been logged. Matched by name, ignoring
+ * case, so "Batch A" and "batch a" are one batch.
+ */
+export async function batchesOfPlan(template: NonLectureTemplate, logs: NonLectureLog[]): Promise<string[]> {
+  const labels = new Map<string, string>()
+  const add = (name: string | null | undefined) => {
+    if (isWholeClassBatch(name)) return
+    const clean = String(name).trim()
+    if (!labels.has(batchKey(clean))) labels.set(batchKey(clean), clean)
+  }
+
+  const assignments = await NonLectureTeacherAssignment.query().where('template_id', template.id).where('status', 'Active')
+  assignments.forEach((a) => add(a.batchName))
+
+  if (template.subjectId && template.classId) {
+    try {
+      const query = db
+        .from('periods_config as pc')
+        .join('subjects_division_masters as sdm', 'sdm.id', 'pc.subjects_division_masters_id')
+        .join('divisions as d', 'd.id', 'pc.division_id')
+        .join('class_day_config as cdc', 'pc.class_day_config_id', 'cdc.id')
+        .join('school_timetable_config as stc', 'cdc.school_timetable_config_id', 'stc.id')
+        .where('sdm.subject_id', template.subjectId)
+        .where('d.class_id', template.classId)
+        .whereNotNull('pc.batch_name')
+        .distinct('pc.batch_name')
+      if (template.academicSessionId) query.where('stc.academic_year', template.academicSessionId)
+      const rows = await query
+      rows.forEach((r: any) => add(r.batch_name))
+    } catch {
+      // the timetable is only a hint; assignments and logs still define the batches
+    }
+  }
+
+  logs.forEach((l) => add(l.batchName))
+  return [...labels.values()]
+}
+
+/** row id -> keys of the batches that have covered it. A whole-class log covers every batch. */
+export function coverageByRow(logs: NonLectureLog[], batches: string[]) {
+  const covered = new Map<number, Set<string>>()
+  const everyBatch = batches.map(batchKey)
+  for (const log of logs) {
+    const keys = isWholeClassBatch(log.batchName) ? everyBatch : [batchKey(String(log.batchName))]
+    for (const id of log.rowIds || []) {
+      const set = covered.get(Number(id)) || new Set<string>()
+      keys.forEach((k) => set.add(k))
+      // a whole-class log in a plan without batches still marks the row
+      if (!keys.length) set.add('')
+      covered.set(Number(id), set)
+    }
+  }
+  return covered
+}
+
+/** True when the row has been covered for every batch (or at all, when the plan has no batches). */
+export const rowCoveredForAll = (covered: Set<string> | undefined, batches: string[]) =>
+  !!covered && covered.size > 0 && batches.every((b) => covered.has(batchKey(b)))
+
+/** Hours each batch has had of a topic: its own sessions plus whole-class sessions. */
+export function hoursByBatch(topicLogs: NonLectureLog[], batches: string[]) {
+  const result = new Map<string, number>()
+  for (const b of batches) result.set(batchKey(b), 0)
+  for (const log of topicLogs) {
+    const hours = Number(log.hoursSpent || 0)
+    if (isWholeClassBatch(log.batchName)) {
+      for (const k of result.keys()) result.set(k, (result.get(k) || 0) + hours)
+    } else {
+      const k = batchKey(String(log.batchName))
+      result.set(k, (result.get(k) || 0) + hours)
+    }
+  }
+  return result
+}
+
 /**
  * Recalculate what has been covered, from the diary logs. Derived data, so a deleted or edited log
- * automatically reverses its effect.
- *  - a plan row is covered when at least one log lists it
- *  - a topic's logged hours is the sum of its logs; it is complete when all its rows are covered
- *    (or, for a topic without rows, when its hours are reached)
+ * automatically reverses its effect. The class is taught in batches, so everything is worked out per batch:
+ *  - a plan row is covered when every batch has a log that lists it
+ *  - a topic's logged hours is what its slowest batch has had; it is complete when all its rows are
+ *    covered (or, for a topic without rows, when every batch has reached its hours)
  */
 export async function recalculateProgress(templateId: number): Promise<void> {
+  const template = await NonLectureTemplate.find(templateId)
   const topics = await NonLectureTemplateTopic.query().where('template_id', templateId)
-  if (topics.length === 0) return
+  if (!template || topics.length === 0) return
   const logs = await NonLectureLog.query().where('template_id', templateId).orderBy('date', 'asc').orderBy('id', 'asc')
+  const batches = await batchesOfPlan(template, logs)
+  const coverage = coverageByRow(logs, batches)
 
   for (const topic of topics) {
     const topicLogs = logs.filter((l) => l.topicId === topic.id)
@@ -365,7 +490,7 @@ export async function recalculateProgress(templateId: number): Promise<void> {
 
     for (const row of rows) {
       const log = coveredBy.get(row.id)
-      const covered = !!log
+      const covered = rowCoveredForAll(coverage.get(row.id), batches)
       const wanted = {
         isCompleted: covered,
         completedHours: covered ? Number(row.requiredHours) : 0,
@@ -383,8 +508,13 @@ export async function recalculateProgress(templateId: number): Promise<void> {
       }
     }
 
-    const logged = Math.round(topicLogs.reduce((sum, l) => sum + Number(l.hoursSpent || 0), 0) * 100) / 100
-    const complete = rows.length > 0 ? rows.every((x) => coveredBy.has(x.id)) : logged >= Number(topic.hours) - 0.01
+    const perBatch = hoursByBatch(topicLogs, batches)
+    const slowest = batches.length ? Math.min(...perBatch.values()) : topicLogs.reduce((sum, l) => sum + Number(l.hoursSpent || 0), 0)
+    const logged = Math.round(slowest * 100) / 100
+    const complete =
+      rows.length > 0
+        ? rows.every((x) => rowCoveredForAll(coverage.get(x.id), batches))
+        : logged >= Number(topic.hours) - 0.01
     if (Number(topic.completedHours) !== logged || topic.isCompleted !== complete) {
       topic.merge({ completedHours: logged, isCompleted: complete })
       await topic.save()

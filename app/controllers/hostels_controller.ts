@@ -21,7 +21,10 @@ export default class HostelsController {
         .preload('rooms', (roomsQuery: any) => {
           roomsQuery.preload('beds', (bedsQuery: any) => {
             bedsQuery.preload('allocations', (allocQuery: any) => {
-              allocQuery.where('status', 'Active').preload('student')
+              // Only the few student fields the hostel screens show, not the whole (wide) student record
+              allocQuery.where('status', 'Active').preload('student', (studentQuery: any) => {
+                studentQuery.select(['id', 'first_name', 'last_name', 'gender', 'gr_no', 'enrollment_code', 'admission_number'])
+              })
             })
           })
         })

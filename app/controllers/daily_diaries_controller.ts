@@ -12,6 +12,7 @@ import SpacesService from '#services/SpacesService'
 import { closureMessage, getCalendarClosure } from '#services/SyllabusHoursService'
 import { termNotStartedMessage } from '#services/timetable_terms'
 import { lessonPlanIdFor, lessonPlanTargetForPeriod, planItemIds } from '#services/lesson_plan_scope'
+import { addBatchHours, batchHoursByTopic, batchOfPeriod, expectedBatchesForPeriod, wholeClassProgress } from '#services/lecture_batch_progress'
 // @ts-ignore
 import PdfPrinterPkg from 'pdfmake/js/Printer.js'
 const PdfPrinter = PdfPrinterPkg.default || PdfPrinterPkg
@@ -174,8 +175,13 @@ export default class DailyDiariesController {
       })
     }
 
+    // A lecture taught in batches counts towards that batch only: the same topic is taught again to
+    // every other batch, so it stays open for them until each batch has had its hours.
+    const batchName = await batchOfPeriod(Number(inputData.periodsConfigId))
+
     const data = {
       periodsConfigId: inputData.periodsConfigId,
+      batchName,
       date: inputData.date,
       topicCovered: inputData.topicCovered,
       resourcesUsed: inputData.resourcesUsed,
@@ -231,6 +237,7 @@ export default class DailyDiariesController {
     }
 
     const topicsToUpdate: Array<{ topic: LessonPlanTopic; diff: number; realRequired: number }> = []
+    const batchHours = batchName ? await batchHoursByTopic([...topicDiffs.keys()]) : null
     for (const [topicId, diff] of topicDiffs.entries()) {
       const topic = await LessonPlanTopic.find(topicId)
       if (!topic) continue
@@ -240,8 +247,11 @@ export default class DailyDiariesController {
       const subtopicsSum = subtopics.reduce((acc, st) => acc + (Number(st.required_hours) || 0), 0)
       const realRequired = subtopics.length > 0 && subtopicsSum > 0 ? subtopicsSum : topic.requiredHours
 
+      // Hours already taught: to this batch only when the period is a batch, else to the whole class
+      const alreadyTaught = batchName ? batchHours?.get(topicId)?.get(batchName) || 0 : topic.completedHours
+
       // Calculate remaining allowed hours
-      const remaining = Math.max(0, realRequired - topic.completedHours)
+      const remaining = Math.max(0, realRequired - alreadyTaught)
 
       // Cap diff to remaining so slight rounding or defaults don't fail the request
       let actualDiff = diff
@@ -249,9 +259,9 @@ export default class DailyDiariesController {
         actualDiff = remaining
       }
 
-      if (topic.completedHours + actualDiff > realRequired + 0.01) {
+      if (alreadyTaught + actualDiff > realRequired + 0.01) {
         return response.badRequest({
-          message: `Cannot log additional ${diff} hour(s) for topic "${topic.name}". It exceeds the required ${realRequired} hours (currently ${topic.completedHours}h completed).`
+          message: `Cannot log additional ${diff} hour(s) for topic "${topic.name}". It exceeds the required ${realRequired} hours (currently ${alreadyTaught}h completed${batchName ? ` for ${batchName}` : ''}).`
         })
       }
 
@@ -259,23 +269,28 @@ export default class DailyDiariesController {
     }
 
     // Apply updates to topics and subtopics
+    const expectedBatches = batchName ? await expectedBatchesForPeriod(Number(inputData.periodsConfigId)) : []
     for (const update of topicsToUpdate) {
-      update.topic.completedHours = Math.round((update.topic.completedHours + update.diff) * 100) / 100
+      let isTopicDone: boolean
+      if (batchName) {
+        await addBatchHours(update.topic.id, batchName, update.diff)
+        const byBatch = (await batchHoursByTopic([update.topic.id])).get(update.topic.id)
+        const whole = wholeClassProgress(byBatch, [...expectedBatches, batchName], update.realRequired)
+        // The topic shows the hours the slowest batch has reached, and is done when every batch is
+        update.topic.completedHours = whole.hours
+        isTopicDone = whole.done
+      } else {
+        update.topic.completedHours = Math.round((update.topic.completedHours + update.diff) * 100) / 100
+        isTopicDone = update.topic.completedHours >= (update.realRequired - 0.01)
+      }
       update.topic.requiredHours = update.realRequired
-      const isTopicDone = update.topic.completedHours >= (update.realRequired - 0.01)
       update.topic.isCompleted = isTopicDone
       await update.topic.save()
 
       // Only mark subtopics as completed if the total required hours for the topic are completed
-      if (isTopicDone) {
-        await db.from('lesson_plan_subtopics')
-          .where('topic_id', update.topic.id)
-          .update({ is_completed: true })
-      } else {
-        await db.from('lesson_plan_subtopics')
-          .where('topic_id', update.topic.id)
-          .update({ is_completed: false })
-      }
+      await db.from('lesson_plan_subtopics')
+        .where('topic_id', update.topic.id)
+        .update({ is_completed: isTopicDone })
     }
 
     const diary = await DailyDiary.create(data)
@@ -626,7 +641,8 @@ export default class DailyDiariesController {
         }
       }
 
-      const className = log.periodConfig?.period_config_class_day?.class?.class || '-'
+      const classOnly = log.periodConfig?.period_config_class_day?.class?.class || '-'
+      const className = log.batchName ? `${classOnly}\n${log.batchName}` : classOnly
       const resources = [log.resourcesUsed, log.attendanceRemarks].filter(Boolean).join(' | ') || '-'
 
       const durationsObj = log.topicDurations

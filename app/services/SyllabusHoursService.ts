@@ -341,14 +341,16 @@ export const allocatedHoursBySubject = (
       const sdmId = p.subjects_division_masters_id
       if (!sdmId || p.is_break || p.is_pt || p.is_free_period || p.is_library || p.is_seminar) continue
 
-      const slotKey = `${sdmId}-${day}-${p.start_time}-${p.end_time}-${p.batch_name || 'lecture'}`
+      // "Batch A" and "batch a " are one batch
+      const batchKey = p.batch_name ? p.batch_name.trim().toLowerCase() : ''
+      const slotKey = `${sdmId}-${day}-${p.start_time}-${p.end_time}-${batchKey || 'lecture'}`
       if (seenSlots.has(slotKey)) continue
       seenSlots.add(slotKey)
 
       const minutes = Math.max(0, toMinutes(p.end_time) - toMinutes(p.start_time)) * (counts[day] || 0)
-      if (p.batch_name) {
+      if (batchKey) {
         const batches = batchMinutes.get(sdmId) || new Map<string, number>()
-        batches.set(p.batch_name, (batches.get(p.batch_name) || 0) + minutes)
+        batches.set(batchKey, (batches.get(batchKey) || 0) + minutes)
         batchMinutes.set(sdmId, batches)
       } else {
         lectureMinutes.set(sdmId, (lectureMinutes.get(sdmId) || 0) + minutes)

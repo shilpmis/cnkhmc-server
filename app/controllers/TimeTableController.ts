@@ -1,4 +1,5 @@
 import ClassDayConfig from '#models/ClassDayConfig'
+import { clearDayConfigCache, sameDayConfigIdsFor, weekConfigIdsFor } from '#services/day_config_cache'
 import Classes from '#models/Classes'
 import Divisions from '#models/Divisions'
 import LabConfig from '#models/LabConfig'
@@ -409,6 +410,7 @@ export default class TimeTableController {
       let class_day_config = await ClassDayConfig.create({
         ...payload
       })
+      clearDayConfigCache()
       return ctx.response.status(201).json(class_day_config)
     } catch (error) {
       console.log(error)
@@ -1902,6 +1904,7 @@ export default class TimeTableController {
     await PeriodsConfig.query().where('class_day_config_id', id).delete();
     
     await config.delete();
+    clearDayConfigCache()
 
     return ctx.response.status(200).json({
       message: 'Class day configuration deleted successfully'
@@ -2010,11 +2013,7 @@ export default class TimeTableController {
     // Fetch all day configs for this day across ALL classes/years in the school config
     let sameDayConfigIds = cachedSameDayConfigIds;
     if (!sameDayConfigIds) {
-      let fetch_day_config_for_same_day = await ClassDayConfig.query()
-        .where('school_timetable_config_id', class_day_config.school_timetable_config_id)
-        .andWhere('day', class_day_config.day);
-      
-      sameDayConfigIds = fetch_day_config_for_same_day.map((c) => c.id);
+      sameDayConfigIds = await sameDayConfigIdsFor(class_day_config.school_timetable_config_id, class_day_config.day);
     }
 
     // The slot being (re)assigned is replaced by this period, so the row currently stored in the
@@ -2098,10 +2097,7 @@ export default class TimeTableController {
 
     let weekConfigIds = cachedWeekConfigIds;
     if (!weekConfigIds) {
-      const allClassDayConfigs = await ClassDayConfig.query()
-        .where('school_timetable_config_id', class_day_config.school_timetable_config_id)
-        .select('id');
-      weekConfigIds = allClassDayConfigs.map(c => c.id);
+      weekConfigIds = await weekConfigIdsFor(class_day_config.school_timetable_config_id);
     }
 
     const periodsForWeekCount = cachedAllWeekPeriods
@@ -2160,11 +2156,7 @@ export default class TimeTableController {
         .where('id', period_config.class_day_config_id)
         .first();
 
-      let fetch_day_config_for_same_day = await ClassDayConfig.query()
-        .where('school_timetable_config_id', school_timetable_config.id)
-        .andWhere('day', check_class_day_config!.day);
-      
-      sameDayConfigIds = fetch_day_config_for_same_day.map((c) => c.id);
+      sameDayConfigIds = await sameDayConfigIdsFor(school_timetable_config.id, check_class_day_config!.day);
     }
 
     const periods = cachedAllWeekPeriods

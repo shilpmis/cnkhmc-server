@@ -14,6 +14,7 @@ const PdfPrinter = PdfPrinterPkg.default || PdfPrinterPkg
 import fs from 'node:fs'
 import SpacesService from '#services/SpacesService'
 import { lessonPlanTargetForPeriod } from '#services/lesson_plan_scope'
+import { batchHoursByTopic, batchOfPeriod, expectedBatchesForPeriod } from '#services/lecture_batch_progress'
 
 const fonts = {
   Roboto: {
@@ -562,11 +563,51 @@ export default class LessonPlanController {
       if (!target) return response.notFound({ message: 'Period not found in timetable configuration' })
       const subjectId = target.subjectId || Number(request.input('subjectId')) || null
       if (!subjectId) return response.ok(null)
-      return response.ok(await this.loadPlan(subjectId, target.academicYear))
+      const plan = await this.loadPlan(subjectId, target.academicYear)
+      return response.ok(plan ? await this.withBatchProgress(plan, Number(request.param('periodsConfigId'))) : null)
     } catch (error: any) {
       console.error('Error in getForPeriod:', error)
       return response.status(500).json({ message: 'Failed to fetch lesson plan', error: error?.message || String(error) })
     }
+  }
+
+  /**
+   * A period taught in batches logs against its own batch: the plan is returned with the topics'
+   * hours and done-state as that batch has them, plus every batch's hours so the screen can show
+   * which batches still have to be taught. A whole-class period gets the plan unchanged.
+   */
+  private async withBatchProgress(plan: LessonPlan, periodsConfigId: number) {
+    const plain: any = plan.serialize()
+    const batch = await batchOfPeriod(periodsConfigId)
+    if (!batch) return plain
+
+    const expected = [...new Set([...(await expectedBatchesForPeriod(periodsConfigId)), batch])]
+    const topics: any[] = plain.topics || []
+    const hours = await batchHoursByTopic(topics.map((t) => Number(t.id)))
+    plain.batchName = batch
+    plain.batch_name = batch
+
+    for (const topic of topics) {
+      const subtopics: any[] = topic.subtopics || []
+      const subSum = subtopics.reduce((acc, st) => acc + (Number(st.requiredHours ?? st.required_hours) || 0), 0)
+      const required = subtopics.length > 0 && subSum > 0 ? subSum : Number(topic.requiredHours ?? topic.required_hours) || 0
+      const byBatch = hours.get(Number(topic.id))
+      const mine = byBatch?.get(batch) || 0
+      const done = mine >= required - 0.01
+
+      topic.completedHours = mine
+      topic.completed_hours = mine
+      topic.isCompleted = done
+      topic.is_completed = done
+      for (const st of subtopics) {
+        st.isCompleted = done
+        st.is_completed = done
+      }
+      const progress = expected.map((b) => ({ batch: b, hours: byBatch?.get(b) || 0, done: (byBatch?.get(b) || 0) >= required - 0.01 }))
+      topic.batchProgress = progress
+      topic.batch_progress = progress
+    }
+    return plain
   }
 
   /** A subject's lesson plan for one session (newest plan when no session is given), with completion worked out. */
@@ -726,46 +767,42 @@ export default class LessonPlanController {
       const subjectId = request.input('subjectId') || request.input('subject_id')
       const schoolId = auth.user?.school_id || request.header('schoolId')
 
-      const query = LessonPlan.query()
+      // One summed query: the database returns a handful of small rows (one per subject) instead of every
+      // topic and subtopic of every plan, which was slow and cost data transfer from the database server.
+      // An item is a subtopic, or a topic that has none; it counts as covered when it is completed.
+      const query = db
+        .from('lesson_plans as lp')
+        .leftJoin('subjects as sub', 'sub.id', 'lp.subject_id')
+        .leftJoin('lesson_plan_topics as t', 't.lesson_plan_id', 'lp.id')
+        .leftJoin('lesson_plan_subtopics as st', 'st.topic_id', 't.id')
+        .groupBy('lp.id', 'lp.subject_id', 'sub.name')
+        .select('lp.subject_id', 'sub.name as subject_name')
+        .select(
+          db.raw('COUNT(t.id) as total_items'),
+          db.raw('COALESCE(SUM(CASE WHEN st.id IS NULL THEN t.required_hours ELSE st.required_hours END), 0) as total_hours'),
+          db.raw('COALESCE(SUM(CASE WHEN st.id IS NULL THEN t.is_completed ELSE st.is_completed END), 0) as completed_items'),
+          db.raw(
+            'COALESCE(SUM(CASE WHEN (CASE WHEN st.id IS NULL THEN t.is_completed ELSE st.is_completed END) = 1 THEN (CASE WHEN st.id IS NULL THEN t.required_hours ELSE st.required_hours END) ELSE 0 END), 0) as completed_hours'
+          )
+        )
 
       // Coverage belongs to one session: a subject's report never mixes in another session's plan
-      if (subjectId) query.where('subject_id', subjectId)
-      if (academicYear) query.where('academic_year', academicYear)
+      if (subjectId) query.where('lp.subject_id', subjectId)
+      if (academicYear) query.where('lp.academic_year', academicYear)
+      if (schoolId) query.where('lp.school_id', schoolId)
 
-      if (schoolId) {
-        query.where('school_id', schoolId)
-      }
-
-      const lessonPlans = await query
-        .preload('subject')
-        .preload('topics', (q) => { q.preload('subtopics') })
-
-      const report = (lessonPlans || []).map(lp => {
-        const topics = lp.topics || []
-        let totalSubtopics = 0, completedSubtopics = 0, totalHours = 0, completedHours = 0
-
-        topics.forEach(topic => {
-          if (topic.subtopics && topic.subtopics.length > 0) {
-            topic.subtopics.forEach(st => {
-              totalSubtopics++
-              totalHours += Number(st.requiredHours) || 0
-              if (st.isCompleted) { completedSubtopics++; completedHours += Number(st.requiredHours) || 0 }
-            })
-          } else {
-            totalSubtopics++
-            totalHours += Number(topic.requiredHours) || 0
-            if (topic.isCompleted) { completedSubtopics++; completedHours += Number(topic.requiredHours) || 0 }
-          }
-        })
-
+      const rows = await query
+      const report = rows.map((r: any) => {
+        const totalSubtopics = Number(r.total_items) || 0
+        const completedSubtopics = Number(r.completed_items) || 0
         return {
-          subjectId: lp.subjectId,
-          subjectName: lp.subject?.name || 'Unknown Subject',
+          subjectId: Number(r.subject_id),
+          subjectName: r.subject_name || 'Unknown Subject',
           totalSubtopics,
           completedSubtopics,
-          totalHours,
-          completedHours,
-          coveragePercentage: totalSubtopics > 0 ? Math.round((completedSubtopics / totalSubtopics) * 100) : 0
+          totalHours: Number(r.total_hours) || 0,
+          completedHours: Number(r.completed_hours) || 0,
+          coveragePercentage: totalSubtopics > 0 ? Math.round((completedSubtopics / totalSubtopics) * 100) : 0,
         }
       })
 
@@ -849,6 +886,7 @@ export default class LessonPlanController {
         diariesUpdated++
       }
 
+      await trx.from('lesson_plan_batch_progress').where('topic_id', topic.id).delete()
       await trx.from('lesson_plan_topics').where('id', topic.id).update({ completed_hours: 0, is_completed: false, updated_at: new Date() })
       if (subtopicIds.length) {
         await trx.from('lesson_plan_subtopics').whereIn('id', subtopicIds).update({ is_completed: false, updated_at: new Date() })
