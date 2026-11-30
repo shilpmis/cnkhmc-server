@@ -3,6 +3,19 @@ import LeavePolicies from '#models/LeavePolicies'
 import LeaveTypeMaster from '#models/LeaveTypeMaster'
 import Staff from '#models/Staff'
 import LeaveApprovalHierarchy from '#models/LeaveApprovalHierarchy'
+import Base from '#models/base'
+import AccessControl from '#services/access_control'
+import {
+  APPROVAL_ADMIN_ROLES,
+  approvalsForApplications,
+  approverByStaff,
+  chainsForStaff,
+  currentStep,
+  markStep,
+  setApprover,
+  startApprovals,
+  type ApprovalStep,
+} from '#services/leave_approval_chain'
 import StaffLeaveApplication from '#models/StaffLeaveApplication'
 import StaffLeaveBalance from '#models/StaffLeaveBalance'
 import CompOffRequest from '#models/CompOffRequest'
@@ -840,6 +853,8 @@ export default class LeavesController {
           { client: trx }
         )
 
+        await startApprovals(application.id, Number(targetStaffId), trx)
+
         // Log the action
         await LeaveLog.create({
           leave_application_id: application.id,
@@ -1048,6 +1063,11 @@ export default class LeavesController {
         number_of_days: numberOfDays
       }).useTransaction(trx).save()
 
+      // the approvers have to look at the changed request again
+      if (application.status === 'pending') {
+        await startApprovals(application.id, application.staff_id, trx)
+      }
+
 
       await trx.commit()
 
@@ -1089,6 +1109,7 @@ export default class LeavesController {
       let query = db.query()
         .from('staff_leave_applications')
         .select(
+          'staff_leave_applications.id as application_id',
           'staff_leave_applications.uuid',
           // 'staff_leave_applications.staff_id',
           'staff_leave_applications.leave_type_id',
@@ -1136,7 +1157,7 @@ export default class LeavesController {
       // Execute query with pagination
       let applications = await query.paginate(ctx.request.input('page', 1), 6);
 
-      return ctx.response.status(200).json(applications);
+      return ctx.response.status(200).json(await this.withApprovals(applications, ctx, 'application_id'));
     } else {
       return ctx.response.status(404).json({
         message: 'This teacher is not available for your school',
@@ -1220,7 +1241,7 @@ export default class LeavesController {
       }
       const myCaliber = currentStaff?.caliber_level ?? (userRole === 2 ? 2 : 4)
 
-      query.andWhere((subQ) => {
+      const legacyVisibility = (subQ: any) => {
         let hasCondition = false
 
         // 1. Direct reportees (explicitly assigned to this manager)
@@ -1256,6 +1277,25 @@ export default class LeavesController {
         if (!hasCondition) {
           subQ.whereRaw('1 = 0')
         }
+      }
+
+      query.andWhere((outer) => {
+        // assigned approver: from the moment it is their turn, and afterwards if they decided
+        outer.whereRaw(
+          `exists (select 1 from leave_application_approvals a
+             where a.leave_application_id = staff_leave_applications.id and a.approver_staff_id = ?
+               and (a.status <> 'pending' or (staff_leave_applications.status = 'pending' and not exists (
+                 select 1 from leave_application_approvals b
+                  where b.leave_application_id = a.leave_application_id and b.step_order < a.step_order
+                    and b.status <> 'approved'))))`,
+          [userStaffId ?? 0]
+        )
+        // no assigned approvers: the role based rules as before
+        outer.orWhere((q) => {
+          q.whereRaw(
+            'not exists (select 1 from leave_application_approvals a where a.leave_application_id = staff_leave_applications.id)'
+          ).andWhere(legacyVisibility)
+        })
       })
     }
 
@@ -1271,7 +1311,7 @@ export default class LeavesController {
 
     try {
       const paginatedResults = await query.paginate(page, 6);
-      return ctx.response.status(200).json(paginatedResults)
+      return ctx.response.status(200).json(await this.withApprovals(paginatedResults, ctx, 'id'))
     } catch (error: any) {
       console.error("QUERY ERROR:", error)
       return ctx.response.status(500).json({
@@ -1306,6 +1346,17 @@ export default class LeavesController {
       })
     }
 
+    if (leave_application.status !== 'pending') {
+      return ctx.response.status(400).json({
+        message: `This leave application has already been ${leave_application.status}.`,
+      })
+    }
+
+    // With assigned approvers, only the one whose turn it is (or an admin in their place) can decide
+    const steps =
+      (await approvalsForApplications([leave_application.id])).get(Number(leave_application.id)) ?? []
+    const step = currentStep(steps)
+
     // Check if user has permission to approve based on the hierarchy and caliber
     const approverRole = ctx.auth.user!.role_id
     const approverStaffId = ctx.auth.user!.staff_id
@@ -1321,8 +1372,21 @@ export default class LeavesController {
     }
     const approverCaliber = approverStaff?.caliber_level ?? (adminRoles.includes(approverRole) ? 1 : approverRole === 2 ? 2 : approverRole === 9 || approverRole === 3 ? 3 : 5)
 
+    if (steps.length > 0) {
+      isAuthorized =
+        !!step &&
+        (APPROVAL_ADMIN_ROLES.includes(approverRole) ||
+          (!!approverStaffId && step.approver_staff_id === Number(approverStaffId)))
+      if (!isAuthorized) {
+        return ctx.response.status(403).json({
+          message: step
+            ? `This leave is waiting for ${step.approver_name} (step ${step.step_order} of ${steps.length}).`
+            : 'This leave application is not waiting for an approval.',
+        })
+      }
+    }
     // 1. Admins / Caliber 1 can approve anything
-    if (adminRoles.includes(approverRole) || approverCaliber === 1) {
+    else if (adminRoles.includes(approverRole) || approverCaliber === 1) {
       isAuthorized = true
     }
     // 2. Direct Reporting Manager
@@ -1345,7 +1409,7 @@ export default class LeavesController {
     }
 
     // 5. Check dynamic leave_approval_hierarchies rules
-    if (!isAuthorized) {
+    if (!isAuthorized && steps.length === 0) {
       const hierarchyRules = await LeaveApprovalHierarchy.query()
         .where('school_id', staff.school_id)
         .andWhere('is_active', true)
@@ -1377,8 +1441,33 @@ export default class LeavesController {
       })
     }
 
+    if (step) {
+      if (payload.status === 'cancelled') {
+        return ctx.response.status(400).json({ message: 'An approver can only approve or reject a leave application.' })
+      }
+      const isLastStep = !steps.some((s) => s.step_order > step.step_order && s.status !== 'approved')
+      if (payload.status === 'approved' && !isLastStep) {
+        return this.approveStep(ctx, leave_application, steps, step, payload.remarks ?? null)
+      }
+    }
+
     const trx = await db.transaction()
     try {
+      if (step) {
+        const decided = await markStep(
+          leave_application.id,
+          step.step_order,
+          payload.status === 'approved' ? 'approved' : 'rejected',
+          ctx.auth.user!.id,
+          payload.remarks ?? null,
+          trx
+        )
+        if (!decided) {
+          await trx.rollback()
+          return ctx.response.status(409).json({ message: 'This step has already been decided. Please refresh.' })
+        }
+      }
+
       // Get leave balance BEFORE making any changes (for logging)
       const originalBalance = await StaffLeaveBalance.query()
         .where('staff_id', leave_application.staff_id)
@@ -1499,6 +1588,207 @@ export default class LeavesController {
         message: error.message,
       })
     }
+  }
+
+  /** An approval that is not the last one: the request moves on to the next approver. */
+  private async approveStep(
+    ctx: HttpContext,
+    application: StaffLeaveApplication,
+    steps: ApprovalStep[],
+    step: ApprovalStep,
+    remarks: string | null
+  ) {
+    const next = steps.find((s) => s.step_order > step.step_order && s.status !== 'approved')!
+    const trx = await db.transaction()
+    try {
+      const decided = await markStep(application.id, step.step_order, 'approved', ctx.auth.user!.id, remarks, trx)
+      if (!decided) {
+        await trx.rollback()
+        return ctx.response.status(409).json({ message: 'This step has already been decided. Please refresh.' })
+      }
+      await LeaveLog.create(
+        {
+          leave_application_id: application.id,
+          action: 'approve',
+          status: 'pending',
+          performed_by: ctx.auth.user!.id,
+          remarks: `Step ${step.step_order} of ${steps.length} approved${remarks ? `: ${remarks}` : ''}`,
+        },
+        { client: trx }
+      )
+      await trx.commit()
+    } catch (error: any) {
+      await trx.rollback()
+      return ctx.response.status(500).json({ message: error.message })
+    }
+    return ctx.response.status(200).json({
+      ...application.serialize(),
+      message: `Approved. Sent to ${next.approver_name} (step ${next.step_order} of ${steps.length}).`,
+    })
+  }
+
+  /** Adds each application's approval steps, and whether the signed in user can decide it now. */
+  private async withApprovals(paginated: any, ctx: HttpContext, idKey: string) {
+    const json = paginated.toJSON()
+    const rows: any[] = json.data.map((row: any) => ({ ...(row.$extras ?? row) }))
+    const approvals = await approvalsForApplications(rows.map((r) => Number(r[idKey])))
+    const staffId = Number(ctx.auth.user!.staff_id) || 0
+    const isAdmin = APPROVAL_ADMIN_ROLES.includes(ctx.auth.user!.role_id)
+    const data = rows.map((row) => {
+      const steps = approvals.get(Number(row[idKey])) ?? []
+      if (steps.length === 0) return { ...row, approvals: [] }
+      const step = row.status === 'pending' ? currentStep(steps) : null
+      return { ...row, approvals: steps, can_act: !!step && (isAdmin || step.approver_staff_id === staffId) }
+    })
+    return { meta: json.meta, data }
+  }
+
+  /** Who may choose other people's approvers */
+  private async canManageApprovers(ctx: HttpContext) {
+    const user = ctx.auth.user!
+    // ADMIN, IT_ADMIN, ORG_ADMIN, SUPER_ADMIN, DEVELOPER (the roles the leave settings page is open to)
+    if ([1, 5, 7, 8, 11].includes(user.role_id)) return true
+    return AccessControl.templateAllows(user, 'update', 'SystemSettings')
+  }
+
+  /** GET leaves/approval-tree : every active staff member and who they are placed under */
+  async indexApprovalTree(ctx: HttpContext) {
+    if (!(await this.canManageApprovers(ctx))) {
+      return ctx.response.forbidden({ message: 'You are not allowed to manage leave approvers.' })
+    }
+    const schoolId = ctx.auth.user!.school_id!
+    const staff = await Staff.query()
+      .where('school_id', schoolId)
+      .andWhere('is_active', true)
+      .preload('department_details')
+      .preload('role_type')
+      .orderBy('first_name', 'asc')
+    const logins = await db.from('users').where('is_active', true).whereNotNull('staff_id').select('staff_id')
+    const withLogin = new Set(logins.map((u) => Number(u.staff_id)))
+    const above = await approverByStaff(schoolId)
+    return ctx.response.ok(
+      staff.map((s) => ({
+        id: s.id,
+        name: this.staffName(s),
+        employee_code: s.employee_code,
+        designation: s.designation || s.role_type?.role || '',
+        department: s.department_details?.name || '',
+        has_login: withLogin.has(s.id),
+        approver_id: above.get(s.id) ?? null,
+      }))
+    )
+  }
+
+  /**
+   * PUT leaves/approval-tree  { staff_ids: number[], approver_id: number | null }
+   * Places the staff under the approver; null takes them out from under theirs.
+   */
+  async saveApprovalTree(ctx: HttpContext) {
+    if (!(await this.canManageApprovers(ctx))) {
+      return ctx.response.forbidden({ message: 'You are not allowed to manage leave approvers.' })
+    }
+    const schoolId = ctx.auth.user!.school_id!
+    const input = ctx.request.input('staff_ids')
+    const staffIds: number[] = Array.isArray(input) ? [...new Set(input.map(Number))] : []
+    const rawApprover = ctx.request.input('approver_id')
+    const approverId = rawApprover === null || rawApprover === undefined ? null : Number(rawApprover)
+
+    const wanted = [...new Set(approverId === null ? staffIds : [approverId, ...staffIds])]
+    if (staffIds.length === 0 || wanted.some((id) => !Number.isInteger(id) || id <= 0)) {
+      return ctx.response.badRequest({ message: 'Choose at least one staff member.' })
+    }
+    const found = await db.from('staff').where('school_id', schoolId).whereIn('id', wanted).select('id')
+    if (found.length !== wanted.length) {
+      return ctx.response.badRequest({ message: 'One of the chosen staff members was not found.' })
+    }
+
+    const saved = await setApprover(schoolId, staffIds, approverId)
+    if (saved === null) {
+      return ctx.response.badRequest({
+        message: 'That would form a loop: the approver is already under one of the chosen people.',
+      })
+    }
+    const people = `${saved} staff member${saved === 1 ? '' : 's'}`
+    return ctx.response.ok({
+      message: approverId === null ? `${people} removed from under their approver.` : `${people} placed under the approver.`,
+      saved,
+    })
+  }
+
+  /** GET leaves/approvers/:staff_id : where this staff member's leave requests go */
+  async fetchApproversOfStaff(ctx: HttpContext) {
+    const staff = await Staff.query()
+      .where('id', ctx.params.staff_id)
+      .andWhere('school_id', ctx.auth.user!.school_id!)
+      .first()
+    if (!staff) return ctx.response.notFound({ message: 'Staff not found' })
+    return ctx.response.ok((await chainsForStaff([staff.id])).get(staff.id) ?? [])
+  }
+
+  /** GET leaves/my-approvals?status=waiting|decided : requests the signed in staff member has to approve */
+  async fetchMyApprovals(ctx: HttpContext) {
+    const staffId = Number(ctx.auth.user!.staff_id) || 0
+    const decided = ctx.request.input('status') === 'decided'
+
+    const assigned = staffId
+      ? await db.from('staff_leave_approvers').where('approver_staff_id', staffId).first()
+      : null
+    const rows = staffId
+      ? await db
+          .from('leave_application_approvals as a')
+          .join('staff_leave_applications as l', 'l.id', 'a.leave_application_id')
+          .join('staff as s', 's.id', 'l.staff_id')
+          .join('leave_types_master as t', 't.id', 'l.leave_type_id')
+          .where('a.approver_staff_id', staffId)
+          .where('s.school_id', ctx.auth.user!.school_id!)
+          .if(decided, (q) => q.whereNot('a.status', 'pending'))
+          .if(!decided, (q) =>
+            q.where('a.status', 'pending').where('l.status', 'pending').whereRaw(
+              `not exists (select 1 from leave_application_approvals b
+                 where b.leave_application_id = a.leave_application_id and b.step_order < a.step_order
+                   and b.status <> 'approved')`
+            )
+          )
+          .orderBy(decided ? 'a.actioned_at' : 'l.from_date', decided ? 'desc' : 'asc')
+          .limit(100)
+          .select(
+            'l.id',
+            'l.uuid',
+            'l.academic_year as academic_session_id',
+            'l.from_date',
+            'l.to_date',
+            'l.number_of_days',
+            'l.is_half_day',
+            'l.half_day_type',
+            'l.reason',
+            'l.status',
+            't.leave_type_name',
+            's.id as staff_id',
+            's.first_name',
+            's.middle_name',
+            's.last_name',
+            'a.status as my_decision'
+          )
+      : []
+
+    const approvals = await approvalsForApplications(rows.map((r) => Number(r.id)))
+    return ctx.response.ok({
+      is_approver: Boolean(assigned) || rows.length > 0 || Boolean(
+        staffId && (await db.from('leave_application_approvals').where('approver_staff_id', staffId).first())
+      ),
+      data: rows.map((row) => ({
+        ...row,
+        // plain calendar dates, whatever the server's time zone
+        from_date: Base.serializeDateAsSQLDateString(row.from_date),
+        to_date: Base.serializeDateAsSQLDateString(row.to_date),
+        approvals: approvals.get(Number(row.id)) ?? [],
+        can_act: !decided,
+      })),
+    })
+  }
+
+  private staffName(staff: Staff) {
+    return [staff.first_name, staff.middle_name, staff.last_name].filter(Boolean).join(' ')
   }
 
   async getStaffLeaveBalances(staffId: number, academicYear: number) {

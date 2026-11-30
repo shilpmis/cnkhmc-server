@@ -24,7 +24,14 @@ export default class NonLectureLog extends BaseModel {
   @column({ columnName: 'staff_id' })
   declare staffId: number
 
-  @column()
+  /** A calendar date: sent to the screens as YYYY-MM-DD, without a time. */
+  @column({
+    serialize: (value: Date | string | null) => {
+      if (!(value instanceof Date)) return value ? String(value).slice(0, 10) : value
+      const month = String(value.getMonth() + 1).padStart(2, '0')
+      return `${value.getFullYear()}-${month}-${String(value.getDate()).padStart(2, '0')}`
+    },
+  })
   declare date: string
 
   @column({ columnName: 'hours_spent' })

@@ -1,4 +1,5 @@
 import Classes from '#models/Classes'
+import { studentSaveError } from '#services/student_save_error'
 import Quota from '#models/Quota'
 import { STUDENT_COLUMNS, normalizeHead, readSheetRow, type StudentColumnKind } from '#services/student_columns'
 import Access from '#services/access_control'
@@ -305,6 +306,18 @@ export default class StundetsController {
 
     const search = String(ctx.request.input('search', '')).trim()
 
+    // Sorting happens in the database so it orders the whole class, not only the page on screen.
+    // Only these fixed expressions can be sorted on; students with no value always come last.
+    const sortColumns: Record<string, string> = {
+      roll_number:
+        'COALESCE(NULLIF(s.fourth_year_roll_number, 0), NULLIF(s.third_year_roll_number, 0), NULLIF(s.second_year_roll_number, 0), NULLIF(s.first_year_roll_number, 0))',
+      gr_no: 's.gr_no',
+      name: "NULLIF(CONCAT_WS(' ', s.first_name, s.last_name), '')",
+      practical_batch: "NULLIF(s.practical_batch, '')",
+    }
+    const sortColumn = sortColumns[String(ctx.request.input('sort_by', ''))]
+    const sortDirection = String(ctx.request.input('sort_dir', 'asc')).toLowerCase() === 'desc' ? 'desc' : 'asc'
+
     try {
       let studentsQuery = await StudentEnrollments.query()
         .where('division_id', division_id)
@@ -330,6 +343,10 @@ export default class StundetsController {
           if (is_meta_req) {
             studentQuery.preload('student_meta')
           }
+        })
+        .if(sortColumn, (q) => {
+          const value = `(SELECT ${sortColumn} FROM students s WHERE s.id = student_enrollments.student_id)`
+          q.orderByRaw(`${value} IS NULL, ${value} ${sortDirection}`).orderBy('student_id', 'asc')
         })
         .paginate(page, 10)
 
@@ -610,7 +627,8 @@ export default class StundetsController {
       // Rollback the transaction in case of error
       console.log('Error while create single student', error)
       await trx.rollback()
-      return ctx.response.status(500).json({ message: 'Error creating student', error: error })
+      const failure = studentSaveError(error)
+      return ctx.response.status(failure.status).json(failure.body)
     }
   }
 
@@ -792,9 +810,8 @@ export default class StundetsController {
     } catch (error) {
       console.log('Erro while Update Student', error)
       await trx.rollback()
-      return ctx.response
-        .status(500)
-        .json({ message: 'Something went wrong!', error: error.message })
+      const failure = studentSaveError(error)
+      return ctx.response.status(failure.status).json(failure.body)
     }
   }
 

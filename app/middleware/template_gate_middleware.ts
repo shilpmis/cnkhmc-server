@@ -1,6 +1,7 @@
 import type { HttpContext } from '@adonisjs/core/http'
 import type { NextFn } from '@adonisjs/core/types/http'
 import AccessControl, { LEGACY_WRITE_ROLES } from '#services/access_control'
+import { isCurrentApprover } from '#services/leave_approval_chain'
 
 /**
  * Enforces permission templates on write requests.
@@ -27,6 +28,10 @@ export default class TemplateGateMiddleware {
     if (!(await AccessControl.hasTemplates(user))) return next()
 
     if (await AccessControl.templateAllows(user, target.action, target.module)) return next()
+
+    // Someone chosen as the approver of this leave decides it, whatever their templates say
+    const decision = /\/leave-application\/status\/([^/?]+)/.exec(ctx.request.url())
+    if (decision && (await isCurrentApprover(user.staff_id, decision[1]))) return next()
 
     return ctx.response.forbidden({
       message: `Your permission templates do not allow you to ${target.action} ${target.module}.`,

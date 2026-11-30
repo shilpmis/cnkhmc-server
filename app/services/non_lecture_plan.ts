@@ -37,9 +37,28 @@ export const PLAN_HEADS: PlanHead[] = [
   { key: 'integration', label: 'Integration', width: 20 },
 ]
 
+/** The 1st-year sheet: an extra "Specific Competencies" column, and "Gilbert's Level". */
+export const FIRST_YEAR_PLAN_HEADS: PlanHead[] = [
+  { key: 'slNo', label: 'Sl. No', width: 8 },
+  { key: 'competency', label: 'Domain of Competency', width: 24 },
+  { key: 'content', label: 'Subject Area', width: 34 },
+  { key: 'specificCompetency', label: 'Specific Competencies', width: 34 },
+  { key: 'miller', label: 'Millers Level', width: 14 },
+  { key: 'outcome', label: 'SLO', width: 30 },
+  { key: 'bloom', label: "Gilbert's Level", width: 22 },
+  { key: 'priority', label: 'Priority', width: 12 },
+  { key: 'tlMm', label: 'T-L Methods', width: 22 },
+  { key: 'assessment', label: 'Formative Assessment', width: 22 },
+  { key: 'integration', label: 'Integration', width: 20 },
+]
+
+/** The sheet layout used by a plan: 1st year has its own, every other year shares one. */
+export const headsForYear = (firstYear: boolean | undefined) => (firstYear ? FIRST_YEAR_PLAN_HEADS : PLAN_HEADS)
+
 export interface PlanRowInput {
   slNo: string | null
   competency: string | null
+  specificCompetency: string | null
   miller: string | null
   content: string | null
   outcome: string | null
@@ -85,11 +104,12 @@ export function headKeyFor(heading: string): keyof PlanRowInput | 'hours' | null
   const c = clean(heading)
   if (!c) return null
   if (['slno', 'sino', 'srno', 'sno', 'code'].includes(c)) return 'slNo'
+  if (c.includes('specificcompet')) return 'specificCompetency'
   if (c.includes('competency')) return 'competency'
   if (c.includes('miller')) return 'miller'
   if (c.includes('content') || c.includes('subjectarea') || c === 'subject' || c === 'topicarea') return 'content'
   if (c.includes('slo') || c.includes('outcome') || c.includes('learningobjective')) return 'outcome'
-  if (c.includes('bloom') || c.includes('guilbert')) return 'bloom'
+  if (c.includes('bloom') || c.includes('guilbert') || c.includes('gilbert')) return 'bloom'
   if (c.includes('priority')) return 'priority'
   if (c.includes('tl') || c.includes('method') || c.includes('media')) return 'tlMm'
   if (c.includes('assessment') || c.includes('formative')) return 'assessment'
@@ -117,6 +137,7 @@ export function parseHoursCell(text: string): number | null {
 const emptyRow = (): PlanRowInput => ({
   slNo: null,
   competency: null,
+  specificCompetency: null,
   miller: null,
   content: null,
   outcome: null,
@@ -138,6 +159,35 @@ export function lessonPlanNumberFrom(text: string): string | null {
 }
 
 /**
+ * The topic name of a "topic row": one cell merged across the sheet (e.g. "Total RBC Count" over all the
+ * columns), with the sub-topic rows below it. Returns null for any other row. A merged cell reports its
+ * text in every column it covers, so such a row would otherwise be read as a data row.
+ * `skip` is true for the second and later rows of a topic cell that is also merged downwards.
+ */
+function mergedTopicRow(row: ExcelJS.Row, texts: string[]): { title: string; skip: boolean } | null {
+  const filled = texts.map((t, i) => (t === '' ? 0 : i + 1)).filter(Boolean)
+  if (filled.length < 3) return null
+  const cells = filled.map((c) => row.getCell(c))
+  if (!cells.every((c) => c.isMerged)) return null
+  const master = cells[0].master
+  if (!cells.every((c) => c.master.address === master.address)) return null
+  return { title: texts[filled[0] - 1].replace(/\s+/g, ' ').trim(), skip: Number(master.row) !== row.number }
+}
+
+/** How many rows a (possibly vertically merged) cell covers. */
+function rowsCovered(ws: ExcelJS.Worksheet, cell: ExcelJS.Cell, column: number): number {
+  if (!cell.isMerged) return 1
+  const master = cell.master.address
+  let count = 0
+  for (let r = Number(cell.master.row); r <= ws.rowCount; r++) {
+    const next = ws.getRow(r).getCell(column)
+    if (!next.isMerged || next.master.address !== master) break
+    count++
+  }
+  return Math.max(1, count)
+}
+
+/**
  * Read a worksheet in the sheet layout. Understands several topic blocks in one sheet, a heading row
  * anywhere in the sheet, merged cells, and a lesson plan number in the title line.
  */
@@ -147,6 +197,7 @@ export function parsePlanWorksheet(ws: ExcelJS.Worksheet): ParsedPlan {
   let current: ParsedTopic | null = null
   let columnMap: Record<number, keyof PlanRowInput | 'hours'> | null = null
   let lessonPlanNumber: string | null = null
+  let headingLine = ''
 
   const maxCol = Math.max(ws.columnCount, 12)
 
@@ -175,6 +226,19 @@ export function parsePlanWorksheet(ws: ExcelJS.Worksheet): ParsedPlan {
       continue
     }
 
+    // A topic name merged across the sheet starts a new topic; the rows below are its sub-topics.
+    // Checked before the heading row: the repeated text of a merged cell must not look like headings.
+    const merged = mergedTopicRow(row, texts)
+    if (merged) {
+      if (merged.skip) continue
+      current = { title: merged.title, rows: [] }
+      topics.push(current)
+      continue
+    }
+
+    // The heading row repeated under a later topic is not a data row
+    if (columnMap && headingLine && texts.join('|').toLowerCase() === headingLine) continue
+
     // Heading row: needs at least Competency or Content plus one more known head
     const heads = texts.map((t) => headKeyFor(t))
     const known = heads.filter(Boolean)
@@ -183,15 +247,17 @@ export function parsePlanWorksheet(ws: ExcelJS.Worksheet): ParsedPlan {
       heads.forEach((h, i) => {
         if (h && !Object.values(columnMap!).includes(h)) columnMap![i + 1] = h
       })
-      if (!current) {
-        current = { title: `Topic ${topics.length + 1}`, rows: [] }
-        topics.push(current)
-      }
+      headingLine = texts.join('|').toLowerCase()
       continue
     }
 
     // Data row
-    if (columnMap && current) {
+    if (columnMap) {
+      // rows that come before any topic name get a numbered topic
+      if (!current) {
+        current = { title: `Topic ${topics.length + 1}`, rows: [] }
+        topics.push(current)
+      }
       const item = emptyRow()
       item.lessonPlanNumber = lessonPlanNumber
       let any = false
@@ -200,7 +266,9 @@ export function parsePlanWorksheet(ws: ExcelJS.Worksheet): ParsedPlan {
         if (!text) continue
         if (key === 'hours') {
           const hours = parseHoursCell(text)
-          if (hours !== null) item.requiredHours = Math.round(hours * 100) / 100
+          // one hours cell merged over several sub-topics is shared between them, not counted for each
+          const span = rowsCovered(ws, row.getCell(Number(colStr)), Number(colStr))
+          if (hours !== null) item.requiredHours = Math.round((hours / span) * 100) / 100
           else warnings.push(`Row ${r}: the hours value "${text}" was not understood, so 1 hour is used.`)
           continue
         }
@@ -226,7 +294,8 @@ const TAUGHT_HEAD = { label: 'Taught (batch: date)', width: 26 }
 /** The sheet's heads, plus a trailing "Taught" column when the export carries batch dates. */
 const headsFor = (input: PlanDocumentInput) => {
   const withTaught = input.topics.some((t) => t.rows.some((r) => r.taught))
-  return { withTaught, count: PLAN_HEADS.length + (withTaught ? 1 : 0) }
+  const heads = headsForYear(input.firstYear)
+  return { heads, withTaught, count: heads.length + (withTaught ? 1 : 0) }
 }
 
 export interface PlanDocumentInput {
@@ -235,6 +304,8 @@ export interface PlanDocumentInput {
   lessonPlanNumber?: string | null
   date?: string | null
   teacherName?: string | null
+  /** Use the 1st-year sheet layout */
+  firstYear?: boolean
   topics: PlanBlock[]
 }
 
@@ -255,9 +326,9 @@ export async function buildPlanWorkbook(input: PlanDocumentInput): Promise<Excel
     },
     views: [{ zoomScale: 70, zoomScaleNormal: 70 }],
   })
-  const { withTaught, count: columnCount } = headsFor(input)
-  PLAN_HEADS.forEach((h, i) => (ws.getColumn(i + 1).width = h.width))
-  if (withTaught) ws.getColumn(PLAN_HEADS.length + 1).width = TAUGHT_HEAD.width
+  const { heads, withTaught, count: columnCount } = headsFor(input)
+  heads.forEach((h, i) => (ws.getColumn(i + 1).width = h.width))
+  if (withTaught) ws.getColumn(heads.length + 1).width = TAUGHT_HEAD.width
 
   const border: Partial<ExcelJS.Borders> = {
     top: { style: 'thin' },
@@ -285,7 +356,7 @@ export async function buildPlanWorkbook(input: PlanDocumentInput): Promise<Excel
     tp.border = { top: { style: 'thin' }, left: { style: 'thin' }, right: { style: 'thin' } }
     r++
 
-    PLAN_HEADS.forEach((h, i) => {
+    heads.forEach((h, i) => {
       const c = ws.getCell(r, i + 1)
       c.value = h.label
       c.font = { bold: true, size: 12, name: 'Times New Roman', family: 1 }
@@ -293,7 +364,7 @@ export async function buildPlanWorkbook(input: PlanDocumentInput): Promise<Excel
       c.border = border
     })
     if (withTaught) {
-      const c = ws.getCell(r, PLAN_HEADS.length + 1)
+      const c = ws.getCell(r, heads.length + 1)
       c.value = TAUGHT_HEAD.label
       c.font = { bold: true, size: 12, name: 'Times New Roman', family: 1 }
       c.alignment = { vertical: 'middle', wrapText: true }
@@ -304,7 +375,7 @@ export async function buildPlanWorkbook(input: PlanDocumentInput): Promise<Excel
 
     const rows = topic.rows
     rows.forEach((row, idx) => {
-      PLAN_HEADS.forEach((h, i) => {
+      heads.forEach((h, i) => {
         const c = ws.getCell(r, i + 1)
         const value = (row as any)[h.key] ?? (h.key === 'slNo' && topic.rows.length ? String(idx + 1) : '')
         c.value = value === null ? '' : value
@@ -312,7 +383,7 @@ export async function buildPlanWorkbook(input: PlanDocumentInput): Promise<Excel
         c.border = border
       })
       if (withTaught) {
-        const c = ws.getCell(r, PLAN_HEADS.length + 1)
+        const c = ws.getCell(r, heads.length + 1)
         c.value = (row as any).taught ?? ''
         c.alignment = { vertical: 'top', wrapText: true }
         c.border = border
@@ -322,56 +393,6 @@ export async function buildPlanWorkbook(input: PlanDocumentInput): Promise<Excel
     r++ // blank line between topics
   }
   return wb
-}
-
-/** pdfmake document for the same layout. */
-export function buildPlanPdfDefinition(input: PlanDocumentInput, logo?: string | null): any {
-  const content: any[] = []
-  const topics = input.topics.length ? input.topics : [{ title: '', rows: [] }]
-  const { withTaught } = headsFor(input)
-
-  topics.forEach((topic, index) => {
-    const body: any[][] = [
-      [...PLAN_HEADS.map((h) => h.label), ...(withTaught ? [TAUGHT_HEAD.label] : [])].map((label) => ({
-        text: label,
-        bold: true,
-        fillColor: '#e5e7eb',
-        alignment: 'center',
-        fontSize: 8,
-      })),
-    ]
-    const rows = topic.rows.length ? topic.rows : [{}, {}, {}, {}]
-    rows.forEach((row, idx) => {
-      body.push([
-        ...PLAN_HEADS.map((h) => ({
-          text: String((row as any)[h.key] ?? (h.key === 'slNo' && topic.rows.length ? idx + 1 : '') ?? ''),
-          fontSize: 8,
-        })),
-        ...(withTaught ? [{ text: String((row as any).taught ?? ''), fontSize: 8 }] : []),
-      ])
-    })
-
-    if (index > 0) content.push({ text: '', pageBreak: 'before' })
-    if (logo && index === 0) content.push({ image: logo, width: 46, alignment: 'left', margin: [0, 0, 0, 4] })
-    content.push({ text: titleLine(input), bold: true, fontSize: 10, margin: [0, 0, 0, 4] })
-    content.push({ text: `Topic : ${topic.title}`, bold: true, fontSize: 9, margin: [0, 0, 0, 4] })
-    content.push({
-      table: {
-        headerRows: 1,
-        widths: [...PLAN_HEADS.map((h) => h.width * 2.4), ...(withTaught ? [TAUGHT_HEAD.width * 2.4] : [])],
-        body,
-      },
-      layout: { hLineWidth: () => 0.5, vLineWidth: () => 0.5 },
-    })
-  })
-
-  return {
-    pageSize: 'A4',
-    pageOrientation: 'landscape',
-    pageMargins: [24, 24, 24, 24],
-    defaultStyle: { font: 'Roboto', fontSize: 8 },
-    content,
-  }
 }
 
 // ─────────────────────────── progress ───────────────────────────

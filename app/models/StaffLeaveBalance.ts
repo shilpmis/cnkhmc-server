@@ -4,6 +4,9 @@ import type { BelongsTo } from '@adonisjs/lucid/types/relations'
 import Staff from './Staff.js'
 import LeaveTypeMaster from './LeaveTypeMaster.js'
 
+// MySQL returns decimal columns as text; adding days to text would glue the digits together
+const toDays = (value: unknown) => (value === null || value === undefined ? value : Number(value))
+
 export default class StaffLeaveBalance extends Base {
   @column()
   declare staff_id: number
@@ -16,19 +19,19 @@ export default class StaffLeaveBalance extends Base {
 
 
 
-  @column()
+  @column({ consume: toDays })
   declare total_leaves: number
 
-  @column()
+  @column({ consume: toDays })
   declare used_leaves: number
 
-  @column()
+  @column({ consume: toDays })
   declare pending_leaves: number
 
-  @column()
+  @column({ consume: toDays })
   declare carried_forward: number
 
-  @column()
+  @column({ consume: toDays })
   declare available_balance: number
 
   @belongsTo(() => Staff, {

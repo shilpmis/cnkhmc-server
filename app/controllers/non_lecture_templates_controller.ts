@@ -9,12 +9,20 @@ import Staff from '#models/Staff'
 import db from '@adonisjs/lucid/services/db'
 import { DateTime } from 'luxon'
 import Access from '#services/access_control'
+import { mayManageNonLecture } from '#services/non_lecture_access'
 import { recalculateProgress, toTeachingHours } from '#services/non_lecture_plan'
 import { closureMessage, getCalendarClosure } from '#services/SyllabusHoursService'
 import { termNotStartedMessage } from '#services/timetable_terms'
 
 /** Roles that may manage any teacher's non-lecture logs (Admin, Principal, IT Admin, Super Admin, HOD, Developer) */
 const LOG_MANAGER_ROLE_IDS = [1, 2, 5, 8, 9, 11]
+
+/** Answers 403 unless the user may make this change. */
+async function mayManageTemplates(ctx: HttpContext, action: 'create' | 'update' | 'delete') {
+  if (await mayManageNonLecture(ctx.auth.user!, action)) return true
+  ctx.response.forbidden({ success: false, message: 'You are not allowed to change non-lecture templates.' })
+  return false
+}
 
 export default class NonLectureTemplatesController {
   /**
@@ -88,7 +96,9 @@ export default class NonLectureTemplatesController {
   /**
    * Create a new non-lecture template with optional initial topics
    */
-  async store({ request, response, auth }: HttpContext) {
+  async store(ctx: HttpContext) {
+    if (!(await mayManageTemplates(ctx, 'create'))) return
+    const { request, response, auth } = ctx
     const trx = await db.transaction()
     try {
       const body = { ...request.all(), ...request.body() }
@@ -216,7 +226,9 @@ export default class NonLectureTemplatesController {
   /**
    * Update template metadata and topic contents
    */
-  async update({ params, request, response }: HttpContext) {
+  async update(ctx: HttpContext) {
+    if (!(await mayManageTemplates(ctx, 'update'))) return
+    const { params, request, response } = ctx
     const trx = await db.transaction()
     try {
       const template = await NonLectureTemplate.findOrFail(params.id, { client: trx })
@@ -341,7 +353,9 @@ export default class NonLectureTemplatesController {
   /**
    * Delete template
    */
-  async destroy({ params, response }: HttpContext) {
+  async destroy(ctx: HttpContext) {
+    if (!(await mayManageTemplates(ctx, 'delete'))) return
+    const { params, response } = ctx
     try {
       const template = await NonLectureTemplate.findOrFail(params.id)
       await template.delete()
@@ -354,7 +368,9 @@ export default class NonLectureTemplatesController {
   /**
    * Assign teacher(s) to a non-lecture template
    */
-  async assignTeachers({ request, response, auth }: HttpContext) {
+  async assignTeachers(ctx: HttpContext) {
+    if (!(await mayManageTemplates(ctx, 'update'))) return
+    const { request, response, auth } = ctx
     const trx = await db.transaction()
     try {
       const body = { ...request.all(), ...request.body() }
@@ -444,7 +460,9 @@ export default class NonLectureTemplatesController {
   /**
    * Delete / remove a teacher assignment
    */
-  async removeAssignment({ params, response }: HttpContext) {
+  async removeAssignment(ctx: HttpContext) {
+    if (!(await mayManageTemplates(ctx, 'update'))) return
+    const { params, response } = ctx
     try {
       const assignment = await NonLectureTeacherAssignment.findOrFail(params.id)
       await assignment.delete()
@@ -796,7 +814,11 @@ export default class NonLectureTemplatesController {
         return response.status(404).json({ success: false, message: 'Log not found' })
       }
       const isAuthor = !!user.staff_id && Number(log.staffId) === Number(user.staff_id)
-      if (!isAuthor && !(await Access.allows(user, 'delete', 'LessonPlan', LOG_MANAGER_ROLE_IDS))) {
+      if (
+        !isAuthor &&
+        !(await Access.allows(user, 'delete', 'LessonPlan', LOG_MANAGER_ROLE_IDS)) &&
+        !(await mayManageNonLecture(user, 'delete'))
+      ) {
         return response.status(403).json({ success: false, message: 'You can only delete your own logs.' })
       }
       const templateId = log.templateId
@@ -838,7 +860,9 @@ export default class NonLectureTemplatesController {
   /**
    * Save default PDF export settings
    */
-  async savePdfSettings({ request, response, auth }: HttpContext) {
+  async savePdfSettings(ctx: HttpContext) {
+    if (!(await mayManageTemplates(ctx, 'update'))) return
+    const { request, response, auth } = ctx
     try {
       const schoolId = request.input('school_id') || auth?.user?.school_id || 1
       const config = request.input('config')

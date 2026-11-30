@@ -278,6 +278,12 @@ router
         router.put('leaves/hierarchy/staff-mappings', [LeavesController, 'updateStaffApprover'])
         router.post('leaves/hierarchy/bulk-assign', [LeavesController, 'bulkAssignApprover'])
         router.get('leaves/hierarchy/eligible-approvers', [LeavesController, 'getEligibleApprovers'])
+
+        // Leave approval tree: who approves whose leave
+        router.get('leaves/approval-tree', [LeavesController, 'indexApprovalTree'])
+        router.put('leaves/approval-tree', [LeavesController, 'saveApprovalTree'])
+        router.get('leaves/approvers/:staff_id', [LeavesController, 'fetchApproversOfStaff'])
+        router.get('leaves/my-approvals', [LeavesController, 'fetchMyApprovals'])
       })
       .use(middleware.auth())
 

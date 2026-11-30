@@ -6,6 +6,9 @@ import Staff from './Staff.js'
 import User from './User.js'
 import LeaveLog from './LeaveLog.js'
 
+// MySQL returns decimal columns as text; adding days to text would glue the digits together
+const toDays = (value: unknown) => (value === null || value === undefined ? value : Number(value))
+
 export default class StaffLeaveApplication extends Base {
   @column()
   declare uuid: string
@@ -43,7 +46,7 @@ export default class StaffLeaveApplication extends Base {
   })
   declare to_date: Date
     
-  @column()
+  @column({ consume: toDays })
   declare number_of_days: number
 
   @column()

@@ -21,6 +21,7 @@ export type ModuleId =
   | 'Admission'
   | 'Timetable'
   | 'LessonPlan'
+  | 'NonLecture'
   | 'Hostel'
   | 'DeadStock'
   | 'Department'
@@ -61,6 +62,9 @@ export const SUBJECT_ALIASES: Record<string, ModuleId> = {
   timetable: 'Timetable',
   lessonplan: 'LessonPlan',
   lessonplans: 'LessonPlan',
+  nonlecture: 'NonLecture',
+  nonlecturetemplate: 'NonLecture',
+  nonlecturetemplates: 'NonLecture',
   hostel: 'Hostel',
   hostels: 'Hostel',
   room: 'Hostel',

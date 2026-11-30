@@ -2787,9 +2787,13 @@ export default class TimeTableController {
     }
 
     // Activity type of each non-lecture subject (e.g. "Seminar"), printed under the subject name
-    const activityTypes = activityTypesBySubject(
-      await getNonLectureTemplatesForClass(division.class_id, Number(academic_session_id), ctx.auth.user?.school_id)
+    const nonLectureTemplates = await getNonLectureTemplatesForClass(
+      division.class_id,
+      Number(academic_session_id),
+      ctx.auth.user?.school_id
     )
+    const activityTypes = activityTypesBySubject(nonLectureTemplates)
+    const nonLectureSubjects = new Set(nonLectureTemplates.map((t) => Number(t.subjectId)).filter(Boolean))
 
     const hasPeriodConfig = school_timetable_config.class_day_config?.some(
       (dayConfig) => dayConfig.period_config && dayConfig.period_config.length > 0
@@ -2830,6 +2834,45 @@ export default class TimeTableController {
       maxPeriods = 8
     }
 
+    // "subject_ids" (division subject ids) prints only those subjects. The days and period columns stay as in
+    // the full timetable, so every class keeps its place in the week.
+    const subjectIds = new Set<number>(
+      String(ctx.request.input('subject_ids') || '')
+        .split(',')
+        .map((id) => Number(id))
+        .filter((id) => Number.isInteger(id) && id > 0)
+    )
+    // "type" prints only the lectures or only the non-lectures. A class is a non-lecture when it is for a batch
+    // or in a lab (as the week view labels it), or its subject has a non-lecture plan.
+    const requestedType = String(ctx.request.input('type') || '')
+    const classType = requestedType === 'lecture' || requestedType === 'non_lecture' ? requestedType : null
+    const isNonLecture = (period: any) =>
+      !!period.batch_name ||
+      !!period.lab_id ||
+      nonLectureSubjects.has(Number(period.period_config_subject?.subject?.id))
+    const ofType = (period: any) => {
+      if (!classType) return true
+      if (period.is_break) return false
+      if (classType === 'non_lecture') return isNonLecture(period)
+      return !!period.subjects_division_masters_id && !isNonLecture(period)
+    }
+    const isFiltered = subjectIds.size > 0 || classType !== null
+    const isPrinted = (period: any) =>
+      ofType(period) &&
+      (subjectIds.size === 0 || (!period.is_break && subjectIds.has(Number(period.subjects_division_masters_id))))
+    const printedSubjectNames = new Set<string>()
+    if (isFiltered) {
+      const printed = dayConfigs.flatMap((d) => d.period_config.filter(isPrinted))
+      if (printed.length === 0) {
+        return ctx.response.notFound({ message: 'There are no such classes in this timetable.' })
+      }
+      // the names are listed when particular subjects were chosen
+      if (subjectIds.size > 0) {
+        for (const p of printed) printedSubjectNames.add(p.period_config_subject?.subject?.name || 'Unknown')
+      }
+    }
+    const typeLabel = classType === 'lecture' ? 'Lectures' : classType === 'non_lecture' ? 'Non-Lectures' : ''
+
     // Construct headers
     const gridHeader = [
       { text: 'Day', style: 'tableHeader', alignment: 'center' }
@@ -2846,7 +2889,7 @@ export default class TimeTableController {
         { text: dayLabel, style: 'dayHeader', alignment: 'center', bold: true }
       ]
 
-      const periods = dayConfig.period_config.slice().sort((a, b) => a.period_order - b.period_order)
+      const periods = dayConfig.period_config.filter(isPrinted).sort((a, b) => a.period_order - b.period_order)
 
       for (let i = 1; i <= maxPeriods; i++) {
         const matchingPeriods = periods.filter(p => p.period_order === i)
@@ -2999,7 +3042,26 @@ export default class TimeTableController {
                     { text: `${academic_session_id || ''}` }
                   ],
                   alignment: 'center', margin: [0, 1, 0, 1], fontSize: 8.5
-                }
+                },
+                ...(typeLabel
+                  ? [
+                      {
+                        text: [{ text: 'Showing: ', bold: true }, { text: `${typeLabel} only` }],
+                        alignment: 'center', margin: [0, 1, 0, 1], fontSize: 8.5
+                      },
+                    ]
+                  : []),
+                ...(printedSubjectNames.size > 0
+                  ? [
+                      {
+                        text: [
+                          { text: printedSubjectNames.size > 1 ? 'Subjects: ' : 'Subject: ', bold: true },
+                          { text: [...printedSubjectNames].join(', ') },
+                        ],
+                        alignment: 'center', margin: [0, 1, 0, 1], fontSize: 8.5
+                      },
+                    ]
+                  : []),
               ],
               margin: [6, 2, 6, 2]
             }]]
@@ -3057,7 +3119,7 @@ export default class TimeTableController {
     pdfDoc.end()
     const pdfBuffer = await pdfBufferPromise
 
-    const filename = `Timetable-Class_${classRow?.class || ''}-${division?.division || ''}.pdf`
+    const filename = `Timetable-Class_${classRow?.class || ''}-${division?.division || ''}${typeLabel ? `-${typeLabel}` : ''}${subjectIds.size ? '-Subjects' : ''}.pdf`
 
     // Upload to DigitalOcean Spaces
     try {

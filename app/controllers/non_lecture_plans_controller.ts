@@ -11,9 +11,9 @@ import NonLectureTemplateTopic from '#models/non_lecture_template_topic'
 import NonLecturePlanRow from '#models/non_lecture_plan_row'
 import NonLectureLog from '#models/non_lecture_log'
 import NonLectureTeacherAssignment from '#models/non_lecture_teacher_assignment'
-import Access from '#services/access_control'
+import { mayManageNonLecture } from '#services/non_lecture_access'
+import { normalizeYearLevel } from '#services/SyllabusHoursService'
 import {
-  buildPlanPdfDefinition,
   buildPlanWorkbook,
   batchesOfPlan,
   coverageByRow,
@@ -25,6 +25,13 @@ import {
   toTeachingHours,
   type PlanDocumentInput,
 } from '#services/non_lecture_plan'
+import {
+  buildLessonPlanSheetDefinition,
+  isoDate,
+  lessonPlanKey,
+  sheetDate,
+  type LessonPlanSheet,
+} from '#services/non_lecture_lp_sheet'
 
 const PdfPrinter = PdfPrinterPkg.default || PdfPrinterPkg
 const fonts = {
@@ -36,8 +43,6 @@ const fonts = {
   },
 }
 
-/** Roles that may build and change plans (Admin, Principal, IT Admin, Super Admin, HOD, Developer), or a template granting it. */
-const MANAGER_ROLE_IDS = [1, 2, 5, 8, 9, 11]
 const MAX_UPLOAD_ROWS = 2000
 
 const text = (max: number) => vine.string().trim().maxLength(max).nullable().optional()
@@ -46,6 +51,7 @@ const rowSchema = vine.object({
   lesson_plan_number: text(30),
   sl_no: text(30),
   competency: text(2000),
+  specific_competency: text(3000),
   miller: text(80),
   content: text(5000),
   outcome: text(3000),
@@ -86,7 +92,7 @@ function blankToNull(value: any): any {
 const sessionLabel = (year?: number | null) => (year ? `${year}-${String(year + 1).slice(2)}` : '')
 
 export default class NonLecturePlansController {
-  /** Find the template in the caller's school; writes also need the right to manage lesson plans. */
+  /** Find the template in the caller's school; writes also need the right to change non-lecture templates. */
   private async authorize(ctx: HttpContext, write: 'create' | 'update' | null) {
     const user = ctx.auth.user!
     const template = await NonLectureTemplate.query()
@@ -98,11 +104,22 @@ export default class NonLecturePlansController {
       ctx.response.notFound({ success: false, message: 'Template not found' })
       return null
     }
-    if (write && !(await Access.allows(user, write, 'LessonPlan', MANAGER_ROLE_IDS))) {
+    if (write && !(await mayManageNonLecture(user, write))) {
       ctx.response.forbidden({ success: false, message: 'You are not allowed to change non-lecture lesson plans.' })
       return null
     }
     return template
+  }
+
+  /** 1st-year plans use their own sheet layout; decided by the subject's year, else the class name. */
+  private async isFirstYear(template: NonLectureTemplate): Promise<boolean> {
+    if (template.subjectId) {
+      const subject = await db.from('subjects').where('id', Number(template.subjectId)).select('year').first()
+      if (subject?.year) return normalizeYearLevel(subject.year) === '1st Year'
+    }
+    if (!template.classId) return false
+    const klass = await db.from('classes').where('id', Number(template.classId)).select('class').first()
+    return normalizeYearLevel(klass?.class) === '1st Year'
   }
 
   private headingFor(template: NonLectureTemplate): string {
@@ -137,7 +154,7 @@ export default class NonLecturePlansController {
     const topicViews = topics.map((topic) => {
       const rows = topic.rows.map((row) => {
         const covering = logs.filter((l) => (l.rowIds || []).map(Number).includes(row.id))
-        const dates = covering.map((l) => String(l.date).slice(0, 10)).sort()
+        const dates = covering.map((l) => isoDate(l.date)).sort()
         return {
           ...row.serialize(),
           covered_count: covering.length,
@@ -145,7 +162,7 @@ export default class NonLecturePlansController {
           // which batches have had this row, and when
           batch_status: batches.map((b) => {
             const own = covering.filter((l) => isWholeClassBatch(l.batchName) || key(String(l.batchName)) === key(b))
-            const ownDates = own.map((l) => String(l.date).slice(0, 10)).sort()
+            const ownDates = own.map((l) => isoDate(l.date)).sort()
             return { batch: b, covered: own.length > 0, dates: ownDates }
           }),
           fully_covered: rowCoveredForAll(coverage.get(row.id), batches),
@@ -179,6 +196,23 @@ export default class NonLecturePlansController {
 
     const subjectRow = template.subjectId ? await db.from('subjects').where('id', Number(template.subjectId)).first() : null
 
+    // a batch's sheet can be exported once that batch has had all rows; the combined sheet needs every batch
+    const lessonPlans = this.groupLessonPlans(topics).map((group) => {
+      const covered = group.rows.filter((r) => rowCoveredForAll(coverage.get(r.row.id), batches)).length
+      return {
+        key: group.key,
+        lesson_plan_number: group.lessonPlanNumber,
+        topics: [...new Set(group.rows.map((r) => r.topic.title))],
+        rows_total: group.rows.length,
+        rows_covered: covered,
+        ready: covered === group.rows.length,
+        batches: batches.map((batch) => {
+          const done = group.rows.filter((r) => coverage.get(r.row.id)?.has(batch.trim().toLowerCase())).length
+          return { batch, rows_covered: done, ready: done === group.rows.length }
+        }),
+      }
+    })
+
     return {
       template: {
         id: template.id,
@@ -192,9 +226,11 @@ export default class NonLecturePlansController {
         total_hours: Number(template.totalHours),
         session_label: sessionLabel(template.academicSessionId),
         heading: this.headingFor(template),
+        is_first_year: await this.isFirstYear(template),
         teachers: await this.teacherNames(template.id),
       },
       topics: topicViews,
+      lesson_plans: lessonPlans,
       batches,
       summary: {
         topics: topicViews.length,
@@ -206,6 +242,94 @@ export default class NonLecturePlansController {
         required_hours: Math.round(topicViews.reduce((s, t) => s + t.required_hours, 0) * 100) / 100,
       },
     }
+  }
+
+  /** The rows of each lesson plan: numbered ones in number order, then each topic's rows without a number. */
+  private groupLessonPlans(topics: NonLectureTemplateTopic[]) {
+    const groups = new Map<
+      string,
+      { key: string; lessonPlanNumber: string | null; rows: { topic: NonLectureTemplateTopic; row: NonLecturePlanRow }[] }
+    >()
+    for (const topic of topics) {
+      for (const row of topic.rows) {
+        const key = lessonPlanKey(row.lessonPlanNumber, topic.id)
+        const group = groups.get(key) || {
+          key,
+          lessonPlanNumber: String(row.lessonPlanNumber ?? '').trim() || null,
+          rows: [],
+        }
+        group.rows.push({ topic, row })
+        groups.set(key, group)
+      }
+    }
+    return [...groups.values()].sort((a, b) => {
+      if (!a.lessonPlanNumber || !b.lessonPlanNumber) return Number(!a.lessonPlanNumber) - Number(!b.lessonPlanNumber)
+      return a.lessonPlanNumber.localeCompare(b.lessonPlanNumber, undefined, { numeric: true })
+    })
+  }
+
+  /** A lesson plan sheet: its rows, and the dates, teachers, conclusions and books from the diary logs. */
+  private toSheet(
+    group: ReturnType<NonLecturePlansController['groupLessonPlans']>[number],
+    logs: NonLectureLog[]
+  ): LessonPlanSheet {
+    const rowIds = new Set(group.rows.map((r) => r.row.id))
+    const own = logs.filter((l) => (l.rowIds || []).some((id) => rowIds.has(Number(id))))
+
+    const byBatch = new Map<string, Set<string>>()
+    for (const log of own) {
+      const batch = isWholeClassBatch(log.batchName) ? '' : String(log.batchName).trim()
+      byBatch.set(batch, (byBatch.get(batch) || new Set<string>()).add(sheetDate(log.date)))
+    }
+    const dates = [...byBatch.entries()].map(([batch, set]) => {
+      const list = [...set].join(', ')
+      if (batch) return `${batch}: ${list}`
+      return byBatch.size > 1 ? `Whole class: ${list}` : list
+    })
+    const unique = (values: (string | null | undefined)[]) => [
+      ...new Set(values.map((v) => String(v ?? '').trim()).filter(Boolean)),
+    ]
+
+    return {
+      lessonPlanNumber: group.lessonPlanNumber,
+      topicNames: unique(group.rows.map((r) => r.topic.title)),
+      rows: group.rows.map(({ row }) => ({
+        slNo: row.slNo,
+        competency: row.competency,
+        specificCompetency: row.specificCompetency,
+        miller: row.miller,
+        content: row.content,
+        outcome: row.outcome,
+        bloom: row.bloom,
+        priority: row.priority,
+        tlMm: row.tlMm,
+        assessment: row.assessment,
+        integration: row.integration,
+      })),
+      dates,
+      teachers: unique(
+        own.map((l) => [l.staff?.first_name, l.staff?.middle_name, l.staff?.last_name].filter(Boolean).join(' '))
+      ),
+      conclusions: unique(own.map((l) => l.conclusion)),
+      referenceBooks: unique(own.map((l) => l.referenceBook)),
+    }
+  }
+
+  /** "Subject - Batch: 2026", the first line of the boxed details. */
+  private async subjectLine(template: NonLectureTemplate): Promise<string> {
+    const subject = template.subjectId
+      ? await db.from('subjects').where('id', Number(template.subjectId)).select('name').first()
+      : null
+    const batch = template.classId
+      ? await db
+          .from('classes as c')
+          .join('batches as b', 'b.id', 'c.batch_id')
+          .where('c.id', Number(template.classId))
+          .select('b.name')
+          .first()
+      : null
+    const name = String(subject?.name || template.title)
+    return batch?.name ? `${name} - Batch: ${batch.name}` : name
   }
 
   /**
@@ -326,6 +450,7 @@ export default class NonLecturePlansController {
               lessonPlanNumber: r.lesson_plan_number ?? null,
               slNo: r.sl_no ?? null,
               competency: r.competency ?? null,
+              specificCompetency: r.specific_competency ?? null,
               miller: r.miller ?? null,
               content: r.content ?? null,
               outcome: r.outcome ?? null,
@@ -453,6 +578,7 @@ export default class NonLecturePlansController {
               lessonPlanNumber: r.lessonPlanNumber?.slice(0, 30) ?? null,
               slNo: (r.slNo ?? String(i)).slice(0, 30),
               competency: r.competency?.slice(0, 2000) ?? null,
+              specificCompetency: r.specificCompetency?.slice(0, 3000) ?? null,
               miller: r.miller?.slice(0, 80) ?? null,
               content: r.content?.slice(0, 5000) ?? null,
               outcome: r.outcome?.slice(0, 3000) ?? null,
@@ -498,21 +624,28 @@ export default class NonLecturePlansController {
   async downloadTemplate(ctx: HttpContext) {
     const user = ctx.auth.user!
     let heading = 'Subject (Class Year)'
+    let firstYear = false
     const templateId = ctx.request.input('template_id')
     if (templateId) {
       const template = await NonLectureTemplate.query().where('id', templateId).preload('class').first()
       if (template && (!template.schoolId || Number(template.schoolId) === Number(user.school_id))) {
         heading = this.headingFor(template)
+        firstYear = await this.isFirstYear(template)
       }
     }
-    const wb = await buildPlanWorkbook({ heading, topics: [] })
+    const wb = await buildPlanWorkbook({ heading, firstYear, topics: [] })
     const buffer = Buffer.from(await wb.xlsx.writeBuffer())
     ctx.response.header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     ctx.response.header('Content-Disposition', 'attachment; filename="non-lecture-lesson-plan-template.xlsx"')
     return ctx.response.send(buffer)
   }
 
-  /** GET non-lecture-templates/:id/plan/export?format=xlsx|pdf&lp_number=&topic_id= */
+  /**
+   * GET non-lecture-templates/:id/plan/export?format=xlsx|pdf&lp_number=&topic_id=&lesson_plan=&batch=
+   * The PDF is laid out like the lecture lesson plan sheet. With lesson_plan (a key from the plan view) it is
+   * that one lesson plan, allowed once it is fully covered (for the given batch, or for every batch when no
+   * batch is given); without it, every lesson plan, one per page.
+   */
   async exportPlan(ctx: HttpContext) {
     const template = await this.authorize(ctx, null)
     if (!template) return
@@ -520,6 +653,9 @@ export default class NonLecturePlansController {
     const format = String(ctx.request.input('format', 'xlsx')).toLowerCase() === 'pdf' ? 'pdf' : 'xlsx'
     const lpNumber = ctx.request.input('lp_number')
     const topicId = ctx.request.input('topic_id')
+    const lessonPlan = String(ctx.request.input('lesson_plan') || '')
+    // only for the sheet of one lesson plan
+    const batch = lessonPlan ? String(ctx.request.input('batch') || '').trim() : ''
 
     const topicsQuery = NonLectureTemplateTopic.query()
       .where('template_id', template.id)
@@ -536,7 +672,7 @@ export default class NonLecturePlansController {
         if (!(l.rowIds || []).map(Number).includes(rowId)) continue
         const batch = isWholeClassBatch(l.batchName) ? 'Whole class' : String(l.batchName).trim()
         const dates = byBatch.get(batch) || []
-        dates.push(String(l.date).slice(0, 10))
+        dates.push(isoDate(l.date))
         byBatch.set(batch, dates)
       }
       return [...byBatch.entries()].map(([b, d]) => b + ': ' + d.join(', ')).join('; ')
@@ -544,6 +680,7 @@ export default class NonLecturePlansController {
 
     const input: PlanDocumentInput = {
       heading: this.headingFor(template),
+      firstYear: await this.isFirstYear(template),
       lessonPlanNumber: lpNumber ? String(lpNumber) : null,
       date: null,
       teacherName: (await this.teacherNames(template.id)).join(', '),
@@ -555,6 +692,7 @@ export default class NonLecturePlansController {
             .map((r) => ({
               slNo: r.slNo,
               competency: r.competency,
+              specificCompetency: r.specificCompetency,
               miller: r.miller,
               content: r.content,
               outcome: r.outcome,
@@ -579,6 +717,49 @@ export default class NonLecturePlansController {
       return ctx.response.send(buffer)
     }
 
+    const logs = await NonLectureLog.query()
+      .where('template_id', template.id)
+      .orderBy('date', 'asc')
+      .orderBy('id', 'asc')
+      .preload('staff')
+    let groups = this.groupLessonPlans(topics)
+    if (lpNumber) groups = groups.filter((g) => g.lessonPlanNumber === String(lpNumber))
+    if (lessonPlan) {
+      groups = groups.filter((g) => g.key === lessonPlan)
+      if (!groups.length) {
+        return ctx.response.notFound({ success: false, message: 'This lesson plan has no rows.' })
+      }
+      const batches = await batchesOfPlan(template, logs)
+      const wanted = batch ? batches.filter((b) => b.toLowerCase() === batch.toLowerCase()) : batches
+      if (batch && !wanted.length) {
+        return ctx.response.notFound({ success: false, message: 'This plan has no such batch.' })
+      }
+      const coverage = coverageByRow(logs, batches)
+      if (!groups[0].rows.every((r) => rowCoveredForAll(coverage.get(r.row.id), wanted))) {
+        return ctx.response.badRequest({
+          success: false,
+          message: `This lesson plan can be exported once all of its rows have been taught to ${batch ? wanted[0] : 'every batch'}.`,
+        })
+      }
+    }
+    // a batch's sheet shows its own sessions and those held for the whole class
+    const sheetLogs = batch
+      ? logs.filter((l) => isWholeClassBatch(l.batchName) || String(l.batchName).trim().toLowerCase() === batch.toLowerCase())
+      : logs
+    const sheets = groups.map((group) => this.toSheet(group, sheetLogs))
+    // a plan without rows still prints one empty sheet
+    if (!sheets.length) {
+      sheets.push({
+        lessonPlanNumber: null,
+        topicNames: topics.map((t) => t.title),
+        rows: [],
+        dates: [],
+        teachers: [],
+        conclusions: [],
+        referenceBooks: [],
+      })
+    }
+
     let logo: string | null = null
     try {
       const logoPath = path.resolve(process.cwd(), 'resources/logo.jpg')
@@ -588,7 +769,11 @@ export default class NonLecturePlansController {
     }
 
     const printer = new PdfPrinter(fonts, fs as any, { resolve: () => {}, resolved: () => Promise.resolve() })
-    const pdfDoc = await (printer as any).createPdfKitDocument(buildPlanPdfDefinition(input, logo))
+    const definition = buildLessonPlanSheetDefinition(
+      { subjectLine: await this.subjectLine(template), firstYear: !!input.firstYear, sheets },
+      logo
+    )
+    const pdfDoc = await (printer as any).createPdfKitDocument(definition)
     const chunks: Buffer[] = []
     pdfDoc.on('data', (chunk: Buffer) => chunks.push(chunk))
     const done = new Promise<Buffer>((resolve, reject) => {
@@ -599,7 +784,13 @@ export default class NonLecturePlansController {
     const pdf = await done
 
     ctx.response.header('Content-Type', 'application/pdf')
-    ctx.response.header('Content-Disposition', `attachment; filename="${safeName}_lesson_plan.pdf"`)
+    const suffix = lessonPlan
+      ? `_LP_${groups[0].lessonPlanNumber || groups[0].rows[0].topic.id}${batch ? `_${batch}` : ''}`
+      : ''
+    ctx.response.header(
+      'Content-Disposition',
+      `attachment; filename="${safeName}_lesson_plan${suffix.replace(/[^a-zA-Z0-9._-]+/g, '_')}.pdf"`
+    )
     return ctx.response.send(pdf)
   }
 }

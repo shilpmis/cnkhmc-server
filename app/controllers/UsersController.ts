@@ -17,6 +17,10 @@ export default class UsersController {
   async indexSchoolUsers(ctx: HttpContext) {
     const page = ctx.request.input('page', 1)
     const type = ctx.request.input('type')
+    // Search and status are applied in the database, so they cover every page
+    const search = String(ctx.request.input('search', '') || '').trim()
+    const like = '%' + search.replace(/[\\%_]/g, '\\$&') + '%'
+    const status = String(ctx.request.input('status', '') || '')
     if (type === 'teachers' || type === 'staff') {
       const staffCategory = ctx.request.input('staff_category')
       const query = Users.query()
@@ -79,16 +83,39 @@ export default class UsersController {
         })
       }
 
+      if (status === 'active' || status === 'inactive') query.where('is_active', status === 'active')
+      if (search) {
+        query.where((q) => {
+          q.where('name', 'like', like)
+            .orWhere('username', 'like', like)
+            .orWhere('email', 'like', like)
+            .orWhereHas('staff', (sq) => {
+              sq.where((w) => {
+                w.whereRaw("CONCAT_WS(' ', first_name, middle_name, last_name) LIKE ?", [like])
+                  .orWhereRaw("CONCAT_WS(' ', first_name, last_name) LIKE ?", [like])
+                  .orWhere('mobile_number', 'like', like)
+                  .orWhere('employee_code', 'like', like)
+              })
+            })
+        })
+      }
+
       const users = await query.paginate(page, 10)
       return ctx.response.json(users.serialize())
     }
 
-    const users = await Users.query()
+    const managementQuery = Users.query()
       .preload('policies')
       .where('school_id', ctx.auth.user!.school_id as number)
       .whereNull('staff_id')
       .andWhereNot('role_id', 6)
-      .paginate(page, 10)
+    if (status === 'active' || status === 'inactive') managementQuery.where('is_active', status === 'active')
+    if (search) {
+      managementQuery.where((q) => {
+        q.where('name', 'like', like).orWhere('username', 'like', like).orWhere('email', 'like', like)
+      })
+    }
+    const users = await managementQuery.paginate(page, 10)
     return ctx.response.json(users.serialize())
   }
 
