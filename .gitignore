@@ -27,3 +27,6 @@ scratch/
 
 # old database credentials used for one-off data copies
 .env.old
+
+# Deployment package: it holds .env, so it must never be committed
+backend.zip
