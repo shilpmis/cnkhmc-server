@@ -11,8 +11,9 @@ import NonLectureTemplateTopic from '#models/non_lecture_template_topic'
 import NonLecturePlanRow from '#models/non_lecture_plan_row'
 import NonLectureLog from '#models/non_lecture_log'
 import NonLectureTeacherAssignment from '#models/non_lecture_teacher_assignment'
-import { mayManageNonLecture } from '#services/non_lecture_access'
+import { mayManageNonLecture, maySeeNonLectureTemplate } from '#services/non_lecture_access'
 import { normalizeYearLevel } from '#services/SyllabusHoursService'
+import { isProxyFor } from '#services/timetable_proxy'
 import {
   buildPlanWorkbook,
   batchesOfPlan,
@@ -100,7 +101,12 @@ export default class NonLecturePlansController {
       .preload('class')
       .first()
 
-    if (!template || (template.schoolId && Number(template.schoolId) !== Number(user.school_id))) {
+    // a teacher only reaches the plans of the templates assigned to them
+    if (
+      !template ||
+      (template.schoolId && Number(template.schoolId) !== Number(user.school_id)) ||
+      !(await maySeeNonLectureTemplate(user, template.id))
+    ) {
       ctx.response.notFound({ success: false, message: 'Template not found' })
       return null
     }
@@ -343,8 +349,10 @@ export default class NonLecturePlansController {
       .where('subject_id', ctx.params.subjectId)
       .where('is_active', true)
       .where((q) => q.where('school_id', Number(user.school_id)).orWhereNull('school_id'))
-    const isTeacher = [6, 10].includes(Number(user.role_id))
     const staffId = user.staff_id ? Number(user.staff_id) : null
+    // a proxy teacher covering this period sees every topic, as its own teacher would
+    const covering = await isProxyFor(staffId, Number(ctx.request.input('periods_config_id')), String(ctx.request.input('date', '')))
+    const isTeacher = [6, 10].includes(Number(user.role_id)) && !covering
 
     const data = []
     for (const template of templates) {
@@ -409,15 +417,17 @@ export default class NonLecturePlansController {
           .delete()
       }
 
+      const savedTopics = await NonLectureTemplateTopic.query({ client: trx }).where('template_id', template.id)
+      const savedRows = await NonLecturePlanRow.query({ client: trx }).whereIn(
+        'topic_id',
+        savedTopics.map((t) => t.id)
+      )
+
       let order = 1
+      // new places of existing topics, written in one query at the end instead of one per topic
+      const newOrder = new Map<number, number>()
       for (const incoming of payload.topics) {
-        let topic: NonLectureTemplateTopic | null = null
-        if (incoming.id) {
-          topic = await NonLectureTemplateTopic.query({ client: trx })
-            .where('id', incoming.id)
-            .where('template_id', template.id)
-            .first()
-        }
+        let topic: NonLectureTemplateTopic | null = savedTopics.find((t) => t.id === incoming.id) ?? null
         if (!topic) {
           topic = await NonLectureTemplateTopic.create(
             {
@@ -431,13 +441,19 @@ export default class NonLecturePlansController {
           )
         } else {
           topic.useTransaction(trx)
-          topic.merge({ title: incoming.title, topicOrder: order })
+          topic.merge({ title: incoming.title })
+          if (topic.topicOrder !== order) newOrder.set(topic.id, order)
         }
         order++
-        if (incoming.assigned_staff_ids) topic.assignedStaffIds = incoming.assigned_staff_ids
+        const staffIds = incoming.assigned_staff_ids
+        const sameStaff =
+          staffIds &&
+          staffIds.length === (topic.assignedStaffIds || []).length &&
+          staffIds.every((id, i) => Number(id) === Number(topic!.assignedStaffIds[i]))
+        if (staffIds && !sameStaff) topic.assignedStaffIds = staffIds
 
         if (incoming.rows) {
-          const existing = await NonLecturePlanRow.query({ client: trx }).where('topic_id', topic.id)
+          const existing = savedRows.filter((r) => r.topicId === topic!.id)
           const keepIds = new Set(incoming.rows.map((r) => r.id).filter(Boolean) as number[])
           const toDelete = existing.filter((r) => !keepIds.has(r.id)).map((r) => r.id)
           if (toDelete.length) await NonLecturePlanRow.query({ client: trx }).whereIn('id', toDelete).delete()
@@ -472,12 +488,20 @@ export default class NonLecturePlansController {
             }
           }
           // a topic with rows is as long as its rows add up to
-          if (incoming.rows.length) topic.hours = Math.round(hoursSum * 100) / 100
-          else if (incoming.hours !== undefined) topic.hours = incoming.hours
-        } else if (incoming.hours !== undefined) {
+          const hours = incoming.rows.length ? Math.round(hoursSum * 100) / 100 : incoming.hours
+          if (hours !== undefined && Number(topic.hours) !== Number(hours)) topic.hours = hours
+        } else if (incoming.hours !== undefined && Number(topic.hours) !== Number(incoming.hours)) {
           topic.hours = incoming.hours
         }
-        await topic.save()
+        if (topic.$isDirty) await topic.save()
+      }
+
+      if (newOrder.size) {
+        const ids = [...newOrder.keys()]
+        await trx.rawQuery(
+          `UPDATE non_lecture_template_topics SET topic_order = CASE id ${ids.map(() => 'WHEN ? THEN ?').join(' ')} END, updated_at = ? WHERE id IN (${ids.map(() => '?').join(', ')})`,
+          [...ids.flatMap((id) => [id, newOrder.get(id)!]), new Date(), ...ids]
+        )
       }
 
       const all = await NonLectureTemplateTopic.query({ client: trx }).where('template_id', template.id)
@@ -538,77 +562,108 @@ export default class NonLecturePlansController {
       return ctx.response.badRequest({ success: false, message: `A file can hold up to ${MAX_UPLOAD_ROWS} rows.` })
     }
 
+    // blocks of the sheet with the same topic name are one topic
+    const titleKey = (title: string) => title.trim().toLowerCase()
+    const incoming = new Map<string, { title: string; rows: (typeof topicsFound)[number]['rows'] }>()
+    for (const found of topicsFound) {
+      if (found.rows.length === 0) continue
+      const title = found.title.slice(0, 255)
+      const block = incoming.get(titleKey(title))
+      if (block) block.rows.push(...found.rows)
+      else incoming.set(titleKey(title), { title, rows: [...found.rows] })
+    }
+    const sumHours = (rows: { requiredHours: number }[]) => Math.round(rows.reduce((s, r) => s + Number(r.requiredHours), 0) * 100) / 100
+
+    // rows are written in batches: one query per row takes minutes for a long syllabus and the request times out
     const trx = await db.transaction()
     let created = 0
     let updated = 0
     let imported = 0
     try {
-      const existingTopics = await NonLectureTemplateTopic.query({ client: trx }).where('template_id', template.id)
-      let nextOrder = existingTopics.reduce((m, t) => Math.max(m, t.topicOrder), 0) + 1
+      const topicsOfPlan = () => NonLectureTemplateTopic.query({ client: trx }).where('template_id', template.id)
+      let topics = await topicsOfPlan()
+      const known = new Set(topics.map((t) => titleKey(t.title)))
+      let nextOrder = topics.reduce((m, t) => Math.max(m, t.topicOrder), 0) + 1
+      const now = new Date()
 
-      for (const found of topicsFound) {
-        if (found.rows.length === 0) continue
-        const title = found.title.slice(0, 255)
-        let topic = existingTopics.find((t) => t.title.trim().toLowerCase() === title.trim().toLowerCase()) || null
-        if (!topic) {
-          topic = await NonLectureTemplateTopic.create(
-            { templateId: template.id, topicOrder: nextOrder++, title, hours: 1, activityType: template.activityType },
-            { client: trx }
-          )
-          existingTopics.push(topic)
-          created++
-        } else {
-          updated++
-          if (replaceRows) await NonLecturePlanRow.query({ client: trx }).where('topic_id', topic.id).delete()
-        }
-
-        const start = replaceRows
-          ? 0
-          : (await NonLecturePlanRow.query({ client: trx }).where('topic_id', topic.id).max('row_order as m').first())?.$extras.m || 0
-        let hours = 0
-        let i = 0
-        for (const r of found.rows) {
-          i++
-          hours += r.requiredHours
-          imported++
-          await NonLecturePlanRow.create(
-            {
-              topicId: topic.id,
-              rowOrder: Number(start) + i,
-              lessonPlanNumber: r.lessonPlanNumber?.slice(0, 30) ?? null,
-              slNo: (r.slNo ?? String(i)).slice(0, 30),
-              competency: r.competency?.slice(0, 2000) ?? null,
-              specificCompetency: r.specificCompetency?.slice(0, 3000) ?? null,
-              miller: r.miller?.slice(0, 80) ?? null,
-              content: r.content?.slice(0, 5000) ?? null,
-              outcome: r.outcome?.slice(0, 3000) ?? null,
-              bloom: r.bloom?.slice(0, 120) ?? null,
-              priority: r.priority?.slice(0, 40) ?? null,
-              tlMm: r.tlMm?.slice(0, 2000) ?? null,
-              assessment: r.assessment?.slice(0, 2000) ?? null,
-              integration: r.integration?.slice(0, 2000) ?? null,
-              requiredHours: r.requiredHours,
-              isCompleted: false,
-              completedHours: 0,
-            },
-            { client: trx }
-          )
-        }
-        const total = await NonLecturePlanRow.query({ client: trx }).where('topic_id', topic.id)
-        topic.useTransaction(trx)
-        topic.hours = Math.round(total.reduce((s, x) => s + Number(x.requiredHours), 0) * 100) / 100 || Math.round(hours * 100) / 100
-        await topic.save()
+      const fresh = [...incoming.entries()].filter(([key]) => !known.has(key)).map(([, block]) => block)
+      created = fresh.length
+      updated = incoming.size - fresh.length
+      if (fresh.length) {
+        await trx.table('non_lecture_template_topics').multiInsert(
+          fresh.map((block) => ({
+            template_id: template.id,
+            topic_order: nextOrder++,
+            title: block.title,
+            hours: sumHours(block.rows),
+            activity_type: template.activityType,
+            created_at: now,
+            updated_at: now,
+          }))
+        )
+        topics = await topicsOfPlan()
       }
 
-      const all = await NonLectureTemplateTopic.query({ client: trx }).where('template_id', template.id)
+      const topicByTitle = new Map<string, NonLectureTemplateTopic>()
+      for (const topic of topics) {
+        if (!topicByTitle.has(titleKey(topic.title))) topicByTitle.set(titleKey(topic.title), topic)
+      }
+      const existingIds = [...incoming.keys()].filter((key) => known.has(key)).map((key) => topicByTitle.get(key)!.id)
+      if (replaceRows && existingIds.length) await NonLecturePlanRow.query({ client: trx }).whereIn('topic_id', existingIds).delete()
+      // rows that stay when the sheet is added below them
+      const kept = !replaceRows && existingIds.length ? await NonLecturePlanRow.query({ client: trx }).whereIn('topic_id', existingIds) : []
+
+      const inserts: Record<string, any>[] = []
+      for (const [key, block] of incoming) {
+        const topic = topicByTitle.get(key)!
+        const before = kept.filter((row) => row.topicId === topic.id)
+        const start = before.reduce((m, row) => Math.max(m, row.rowOrder), 0)
+        block.rows.forEach((r, i) => {
+          inserts.push({
+            topic_id: topic.id,
+            row_order: start + i + 1,
+            lesson_plan_number: r.lessonPlanNumber?.slice(0, 30) ?? null,
+            sl_no: (r.slNo ?? String(i + 1)).slice(0, 30),
+            competency: r.competency?.slice(0, 2000) ?? null,
+            specific_competency: r.specificCompetency?.slice(0, 3000) ?? null,
+            miller: r.miller?.slice(0, 80) ?? null,
+            content: r.content?.slice(0, 5000) ?? null,
+            outcome: r.outcome?.slice(0, 3000) ?? null,
+            bloom: r.bloom?.slice(0, 120) ?? null,
+            priority: r.priority?.slice(0, 40) ?? null,
+            tl_mm: r.tlMm?.slice(0, 2000) ?? null,
+            assessment: r.assessment?.slice(0, 2000) ?? null,
+            integration: r.integration?.slice(0, 2000) ?? null,
+            required_hours: r.requiredHours,
+            is_completed: false,
+            completed_hours: 0,
+            created_at: now,
+            updated_at: now,
+          })
+        })
+        imported += block.rows.length
+
+        const hours = Math.round((sumHours(block.rows) + before.reduce((s, row) => s + Number(row.requiredHours), 0)) * 100) / 100
+        if (known.has(key) && Number(topic.hours) !== hours) {
+          topic.useTransaction(trx)
+          topic.hours = hours
+          await topic.save()
+        } else {
+          topic.hours = hours
+        }
+      }
+      for (let i = 0; i < inserts.length; i += 250) {
+        await trx.table('non_lecture_plan_rows').multiInsert(inserts.slice(i, i + 250))
+      }
+
       template.useTransaction(trx)
-      template.totalHours = Math.round(all.reduce((s, t) => s + Number(t.hours || 0), 0) * 100) / 100
+      template.totalHours = Math.round(topics.reduce((s, t) => s + Number(t.hours || 0), 0) * 100) / 100
       await template.save()
       await trx.commit()
     } catch (error: any) {
       await trx.rollback()
       console.error('NonLecturePlansController.uploadPlan error:', error)
-      return ctx.response.status(500).json({ success: false, message: 'Failed to import the lesson plan: ' + error.message })
+      return ctx.response.status(500).json({ success: false, message: 'Failed to import the lesson plan: ' + (error.sqlMessage || error.message) })
     }
 
     await recalculateProgress(template.id)
@@ -628,7 +683,11 @@ export default class NonLecturePlansController {
     const templateId = ctx.request.input('template_id')
     if (templateId) {
       const template = await NonLectureTemplate.query().where('id', templateId).preload('class').first()
-      if (template && (!template.schoolId || Number(template.schoolId) === Number(user.school_id))) {
+      if (
+        template &&
+        (!template.schoolId || Number(template.schoolId) === Number(user.school_id)) &&
+        (await maySeeNonLectureTemplate(user, template.id))
+      ) {
         heading = this.headingFor(template)
         firstYear = await this.isFirstYear(template)
       }

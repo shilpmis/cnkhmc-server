@@ -32,6 +32,7 @@ import PayrollController from '#controllers/PayrollController'
 import StaffAttendanceController from '#controllers/StaffAttendanceController'
 import SubjectController from '#controllers/SubjectController'
 import TimeTableController from '#controllers/TimeTableController'
+import TimetableProxiesController from '#controllers/timetable_proxies_controller'
 import ReportController from '#controllers/ReportController'
 import AcademicCalendarSettingsController from '#controllers/AcademicCalendarSettingsController'
 import DepartmentController from '#controllers/departments_controller'
@@ -503,6 +504,13 @@ router
     router.post('timetable/terms/activate', [TimeTableController, 'activateTerm'])
     router.post('timetable/terms/make-live', [TimeTableController, 'makeTermLive'])
     router.put('timetable/term/week', [TimeTableController, 'saveTermWeek'])
+    // Proxy (substitute) teachers for one date
+    router.get('timetable/proxies/mine', [TimetableProxiesController, 'mine'])
+    router.get('timetable/proxies', [TimetableProxiesController, 'day'])
+    router.post('timetable/proxies', [TimetableProxiesController, 'store'])
+    router.delete('timetable/proxies/:id', [TimetableProxiesController, 'destroy'])
+    router.post('timetable/duties', [TimetableProxiesController, 'storeDuty'])
+    router.delete('timetable/duties/:id', [TimetableProxiesController, 'destroyDuty'])
     router.get('timetable/teacher', [TimeTableController, 'getTeacherTimetable'])
     router.get('timetable/teacher/availability', [TimeTableController, 'getTeacherAvailability'])
     router.get('timetable/:division_id', [TimeTableController ,'fetchTimeTableForDivision'])
@@ -668,6 +676,7 @@ router
     router.get('non-lecture-templates/:id', [NonLectureTemplatesController, 'show'])
     router.put('non-lecture-templates/:id', [NonLectureTemplatesController, 'update'])
     router.delete('non-lecture-templates/:id', [NonLectureTemplatesController, 'destroy'])
+    router.delete('non-lecture-templates/:id/topics/:topicId', [NonLectureTemplatesController, 'destroyTopic'])
 
     // Student Certificates Generation & Audit Logs
     router.post('students/:student_id/certificates/generate', [StudentCertificatesController, 'generateAndUpload'])

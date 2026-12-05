@@ -1,4 +1,5 @@
 /// app/controllers/AttendanceController.ts
+import { byRollNumber } from '#services/roll_order'
 import { HttpContext } from '@adonisjs/core/http'
 import AttendanceMaster from '#models/AttendanceMasters'
 import AttendanceDetail from '#models/AattendanceDetail'
@@ -164,7 +165,7 @@ export default class AttendanceController {
             roll_number: (student.student as any)[rollColumn],
             status: null,
             remarks: null,
-          })),
+          })).sort(byRollNumber),
           is_marked: false,
         })
       }
@@ -180,7 +181,7 @@ export default class AttendanceController {
           roll_number: (detail.student as any)[rollColumn],
           status: detail.attendance_status,
           remarks: detail.remarks,
-        })),
+        })).sort(byRollNumber),
         is_marked: true,
       }
 

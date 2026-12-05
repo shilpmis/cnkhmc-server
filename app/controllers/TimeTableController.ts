@@ -1402,10 +1402,21 @@ export default class TimeTableController {
     const division_id = ctx.params.division_id;
     const academic_session = ctx.request.input('academic_session') || ctx.request.input('academic_session_id') || ctx.request.input('academic_year');
 
+    // The snapshots are large (hundreds of KB each, many MB per class), so the list leaves them out and only
+    // counts their periods in the database; a snapshot is read on its own with version/detail/:id.
+    // ?with_data=1 still returns them all.
+    const withData = ['1', 'true'].includes(String(ctx.request.input('with_data', '')))
     const query = TimetableVersion.query()
       .where('division_id', division_id)
       .preload('user')
       .orderBy('created_at', 'desc');
+    if (!withData) {
+      query.select(
+        'id', 'division_id', 'academic_year', 'version_name', 'start_date', 'end_date', 'is_active', 'term_id',
+        'created_by', 'created_at', 'updated_at',
+        db.raw('CASE WHEN JSON_VALID(version_data) THEN JSON_LENGTH(version_data) ELSE 0 END AS total_periods')
+      );
+    }
 
     if (academic_session) {
       query.andWhere('academic_year', Number(academic_session));
@@ -1413,6 +1424,10 @@ export default class TimeTableController {
 
     const versions = await query;
     const formatted = versions.map(v => {
+      if (!withData) {
+        const { version_data: _omitted, ...rest } = v.toJSON() as any;
+        return { ...rest, total_periods: Number(v.$extras.total_periods) || 0 };
+      }
       let parsedData = [];
       try {
         parsedData = typeof v.version_data === 'string' ? JSON.parse(v.version_data) : v.version_data;

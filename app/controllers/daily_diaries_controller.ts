@@ -206,7 +206,8 @@ export default class DailyDiariesController {
       .map(Number).filter((n) => Number.isFinite(n) && n > 0)
 
     if (requestedTopicIds.length || requestedSubtopicIds.length) {
-      const target = await lessonPlanTargetForPeriod(Number(inputData.periodsConfigId))
+      // a proxy teacher logs the subject they were given for this period on this date
+      const target = await lessonPlanTargetForPeriod(Number(inputData.periodsConfigId), { staffId: user.staff_id, date: inputData.date })
       const subjectId = target?.subjectId || Number(request.input('subjectId')) || null
       if (!target || !subjectId) {
         return response.badRequest({ message: 'This period has no subject assigned, so syllabus topics cannot be logged for it.' })
@@ -220,7 +221,7 @@ export default class DailyDiariesController {
         requestedTopicIds.some((id) => !allowed.topicIds.has(id)) || requestedSubtopicIds.some((id) => !allowed.subtopicIds.has(id))
       if (outside) {
         return response.badRequest({
-          message: "Some selected topics belong to another session's syllabus. Close the log, open it again and select the topics again.",
+          message: "Some selected topics are not in the syllabus of this lecture's subject and session. Close the log, open it again and select the topics again.",
         })
       }
     }

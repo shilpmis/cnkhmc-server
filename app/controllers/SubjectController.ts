@@ -238,6 +238,7 @@ export default class SubjectController {
           .first();
 
         if (!staff_enrollment) {
+          await trx.rollback()
           return ctx.response.status(404).json({
             message: 'Staff not found',
           })

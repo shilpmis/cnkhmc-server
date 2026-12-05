@@ -1,3 +1,5 @@
+import { coversSubjectOn } from '#services/timetable_proxy'
+import { byRollNumber } from '#services/roll_order'
 import { HttpContext } from '@adonisjs/core/http'
 import { DateTime } from 'luxon'
 import db from '@adonisjs/lucid/services/db'
@@ -233,6 +235,17 @@ export default class LectureAttendanceController {
           assignedIds = [...new Set(staffAssignments.map((a: any) => a.subjects_division_id))].filter(Boolean)
         }
 
+        // Classes covered as proxy in the last week, so attendance can be taken (or completed) for them too
+        const weekAgo = DateTime.now().minus({ days: 7 }).toISODate()
+        const covered = await db
+          .from('timetable_proxies')
+          .where('proxy_staff_id', staffId)
+          .where('date', '>=', weekAgo!)
+          .where('date', '<=', DateTime.now().toISODate()!)
+          .whereNotNull('subjects_division_masters_id')
+          .select('subjects_division_masters_id')
+        assignedIds = [...new Set([...assignedIds, ...covered.map((c: any) => c.subjects_division_masters_id)])].filter(Boolean)
+
         if (assignedIds.length === 0) return ctx.response.status(200).json({ data: [] })
 
         subjectDivisionQuery = subjectDivisionQuery.whereIn('id', assignedIds)
@@ -312,7 +325,10 @@ export default class LectureAttendanceController {
               .where('subject_id', subject_id)
               .first()
 
-            if (!isAssigned) {
+            // a proxy teacher takes attendance for the class they cover that day
+            const coverDate = new Date(Number(unix_date) * 1000).toISOString().split('T')[0]
+            const covers = !isAssigned && (await coversSubjectOn(staffId, Number(division_id), Number(subject_id), coverDate))
+            if (!isAssigned && !covers) {
               return ctx.response.status(403).json({
                 message: 'You are only authorized to view or take attendance for subjects and classes assigned to you.'
               })
@@ -365,7 +381,7 @@ export default class LectureAttendanceController {
             roll_number: (d.student as any)[rollColumn] ?? null,
             status: d.attendance_status,
             remarks: d.remarks,
-          })),
+          })).sort(byRollNumber),
         })
       }
 
@@ -393,7 +409,7 @@ export default class LectureAttendanceController {
           roll_number: (e.student as any)[rollColumn] ?? null,
           status: null,
           remarks: null,
-        })),
+        })).sort(byRollNumber),
       })
     } catch (error) {
       return ctx.response.status(500).json({ message: 'Error fetching attendance', error: error.message })

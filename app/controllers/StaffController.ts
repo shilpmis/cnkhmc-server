@@ -87,10 +87,18 @@ export default class StaffController {
 
       // Join and filter based on type
       if (type === 'teaching') {
+        // with_medical: hospital doctors (staff type "Hospital Staff", category "Medical") teach too, so the
+        // lists for subjects, timetable and lesson plans include them; the Staff page's Teaching tab does not
+        const withMedical = String(ctx.request.input('with_medical', '')) === 'true'
         staffQuery
           .leftJoin('staff_enrollments as se', 'staff.id', 'se.staff_id')
           .leftJoin('staff_role_master as sm', 'staff.staff_role_id', 'sm.id')
-          .where('sm.is_teaching_role', 1)
+          .where((q) => {
+            q.where('sm.is_teaching_role', 1)
+            if (withMedical) {
+              q.orWhere((m) => m.where('staff.staff_type', 'Hospital Staff').whereRaw('LOWER(staff.staff_category) = ?', ['medical']))
+            }
+          })
           .select([
             'staff.*',
             'se.id as staff_enrollment_id',

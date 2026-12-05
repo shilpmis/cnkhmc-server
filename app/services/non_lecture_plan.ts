@@ -189,7 +189,8 @@ function rowsCovered(ws: ExcelJS.Worksheet, cell: ExcelJS.Cell, column: number):
 
 /**
  * Read a worksheet in the sheet layout. Understands several topic blocks in one sheet, a heading row
- * anywhere in the sheet, merged cells, and a lesson plan number in the title line.
+ * anywhere in the sheet (one for every topic, or a single one at the top), merged cells, and a lesson plan
+ * number in the title line.
  */
 export function parsePlanWorksheet(ws: ExcelJS.Worksheet): ParsedPlan {
   const warnings: string[] = []
@@ -198,6 +199,8 @@ export function parsePlanWorksheet(ws: ExcelJS.Worksheet): ParsedPlan {
   let columnMap: Record<number, keyof PlanRowInput | 'hours'> | null = null
   let lessonPlanNumber: string | null = null
   let headingLine = ''
+  // after a "Topic :" line the topic's own heading row may follow; when it does not, the one above stays
+  let headingMayFollow = false
 
   const maxCol = Math.max(ws.columnCount, 12)
 
@@ -222,7 +225,7 @@ export function parsePlanWorksheet(ws: ExcelJS.Worksheet): ParsedPlan {
     if (topicMatch && !texts.some((t) => /competency/i.test(t))) {
       current = { title: topicMatch[1].trim() || `Topic ${topics.length + 1}`, rows: [] }
       topics.push(current)
-      columnMap = null
+      headingMayFollow = true
       continue
     }
 
@@ -242,17 +245,21 @@ export function parsePlanWorksheet(ws: ExcelJS.Worksheet): ParsedPlan {
     // Heading row: needs at least Competency or Content plus one more known head
     const heads = texts.map((t) => headKeyFor(t))
     const known = heads.filter(Boolean)
-    if (!columnMap && known.length >= 3 && (heads.includes('competency') || heads.includes('content'))) {
+    // with a heading already known, only a row of short labels replaces it: syllabus text is never taken for one
+    const mayBeHeading = !columnMap || (headingMayFollow && nonEmpty.every((t) => t.length <= 40))
+    if (mayBeHeading && known.length >= 3 && (heads.includes('competency') || heads.includes('content'))) {
       columnMap = {}
       heads.forEach((h, i) => {
         if (h && !Object.values(columnMap!).includes(h)) columnMap![i + 1] = h
       })
       headingLine = texts.join('|').toLowerCase()
+      headingMayFollow = false
       continue
     }
 
     // Data row
     if (columnMap) {
+      headingMayFollow = false
       // rows that come before any topic name get a numbered topic
       if (!current) {
         current = { title: `Topic ${topics.length + 1}`, rows: [] }
@@ -495,10 +502,15 @@ export async function recalculateProgress(templateId: number): Promise<void> {
   const logs = await NonLectureLog.query().where('template_id', templateId).orderBy('date', 'asc').orderBy('id', 'asc')
   const batches = await batchesOfPlan(template, logs)
   const coverage = coverageByRow(logs, batches)
+  // one read for all topics: a long syllabus has well over a hundred of them
+  const allRows = await NonLecturePlanRow.query().whereIn(
+    'topic_id',
+    topics.map((t) => t.id)
+  )
 
   for (const topic of topics) {
     const topicLogs = logs.filter((l) => l.topicId === topic.id)
-    const rows = await NonLecturePlanRow.query().where('topic_id', topic.id)
+    const rows = allRows.filter((x) => x.topicId === topic.id)
     const rowIdsOfTopic = new Set(rows.map((x) => x.id))
 
     // the latest log that covered each row supplies its conclusion and reference book
@@ -519,7 +531,7 @@ export async function recalculateProgress(templateId: number): Promise<void> {
         referenceBook: log?.referenceBook ?? null,
       }
       if (
-        row.isCompleted !== wanted.isCompleted ||
+        Boolean(row.isCompleted) !== wanted.isCompleted ||
         Number(row.completedHours) !== wanted.completedHours ||
         (row.conclusion ?? null) !== wanted.conclusion ||
         (row.referenceBook ?? null) !== wanted.referenceBook
@@ -536,7 +548,7 @@ export async function recalculateProgress(templateId: number): Promise<void> {
       rows.length > 0
         ? rows.every((x) => rowCoveredForAll(coverage.get(x.id), batches))
         : logged >= Number(topic.hours) - 0.01
-    if (Number(topic.completedHours) !== logged || topic.isCompleted !== complete) {
+    if (Number(topic.completedHours) !== logged || Boolean(topic.isCompleted) !== complete) {
       topic.merge({ completedHours: logged, isCompleted: complete })
       await topic.save()
     }

@@ -550,7 +550,8 @@ export default class StundetsController {
       }
 
       // Remove class_id from payload.students_data
-      const { class_id, remarks, ...studentDataWithoutClassId } = payload.students_data
+      // quota and fee plan arrive with the student details but are kept on the enrollment and the fee record, not on the student
+      const { class_id, remarks, quota_id: _quota, fees_plan_id: _plan, ...studentDataWithoutClassId } = payload.students_data as any
 
       // Create student within the transaction with unique enrollment code
       let student_data = await Students.create(
@@ -724,7 +725,8 @@ export default class StundetsController {
 
     try {
       if (payload.students_data && Object.keys(payload.students_data).length > 0) {
-        const { class_id, ...studentData } = payload.students_data as any
+        // quota and fee plan are handled below (enrollment and fee record), never as student columns
+        const { class_id, quota_id: _quota, fees_plan_id: _plan, ...studentData } = payload.students_data as any
         
         if (class_id) {
           const div = await Divisions.query().where('id', class_id).first()

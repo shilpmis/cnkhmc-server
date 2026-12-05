@@ -50,6 +50,16 @@ export function studentSaveError(error: any): { status: number; body: Record<str
   }
   return {
     status: 500,
-    body: { message: `The student could not be saved${error?.code ? ` (${error.code})` : ''}. Please contact support.` },
+    body: { message: `The student could not be saved. Reason: ${reason(error)}` },
   }
+}
+
+/** Why an unexpected failure happened, in one line, without any SQL or saved values. */
+function reason(error: any): string {
+  const message = String(error?.message || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const carriesQuery = !!error?.sqlMessage || /\b(select|insert|update|delete)\b/i.test(message)
+  if (carriesQuery || !message) return String(error?.code || error?.name || 'unknown error')
+  return message.slice(0, 200)
 }

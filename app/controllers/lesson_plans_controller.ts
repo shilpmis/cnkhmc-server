@@ -557,9 +557,13 @@ export default class LessonPlanController {
   // Subject and session both come from the period itself (its subject assignment and its timetable),
   // so a lecture is always logged against the syllabus of the session it was taught in, whatever
   // session the screen happens to show.
-  public async getForPeriod({ request, response }: HttpContext) {
+  public async getForPeriod({ request, response, auth }: HttpContext) {
     try {
-      const target = await lessonPlanTargetForPeriod(Number(request.param('periodsConfigId')))
+      // with ?date=, a proxy teacher of this period on that date gets the plan of the subject they were given
+      const target = await lessonPlanTargetForPeriod(Number(request.param('periodsConfigId')), {
+        staffId: auth.user?.staff_id ?? null,
+        date: request.input('date') ? String(request.input('date')) : null,
+      })
       if (!target) return response.notFound({ message: 'Period not found in timetable configuration' })
       const subjectId = target.subjectId || Number(request.input('subjectId')) || null
       if (!subjectId) return response.ok(null)
@@ -1214,7 +1218,6 @@ export default class LessonPlanController {
     // ── G. Build detail strings ───────────────────────────────────────────
     const parentTopicName = [...new Set(subtopics.map(st => st.topic?.name).filter(Boolean))].join(' / ') || 'N/A'
     const subtopicNameHeader = subtopics.map(st => st.name).join(', ')
-    const competencyHeader = [...new Set(subtopics.map(st => st.competency).filter(Boolean))].join(', ') || 'N/A'
     const conclusionText = dailyLogs.map(log => log.conclusion).filter(Boolean).join('\n') || 'N/A'
     const referenceBookText = dailyLogs.map(log => log.referenceBook).filter(Boolean).join('\n') || 'N/A'
 
@@ -1379,10 +1382,6 @@ export default class LessonPlanController {
                     paddingTop: () => 0, paddingBottom: () => 0
                   },
                   margin: [0, 3, 0, 5]
-                },
-                {
-                  text: [{ text: 'Specific Competancies:- ', bold: true }, { text: competencyHeader }],
-                  margin: [0, 2, 0, 2], fontSize: 8
                 }
               ],
               margin: [8, 6, 8, 6]

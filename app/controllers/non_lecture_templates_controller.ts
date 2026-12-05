@@ -9,19 +9,29 @@ import Staff from '#models/Staff'
 import db from '@adonisjs/lucid/services/db'
 import { DateTime } from 'luxon'
 import Access from '#services/access_control'
-import { mayManageNonLecture } from '#services/non_lecture_access'
+import { mayManageNonLecture, maySeeNonLectureTemplate, visibleNonLectureTemplateIds } from '#services/non_lecture_access'
 import { recalculateProgress, toTeachingHours } from '#services/non_lecture_plan'
 import { closureMessage, getCalendarClosure } from '#services/SyllabusHoursService'
 import { termNotStartedMessage } from '#services/timetable_terms'
+import { isProxyFor } from '#services/timetable_proxy'
 
 /** Roles that may manage any teacher's non-lecture logs (Admin, Principal, IT Admin, Super Admin, HOD, Developer) */
 const LOG_MANAGER_ROLE_IDS = [1, 2, 5, 8, 9, 11]
 
-/** Answers 403 unless the user may make this change. */
-async function mayManageTemplates(ctx: HttpContext, action: 'create' | 'update' | 'delete') {
-  if (await mayManageNonLecture(ctx.auth.user!, action)) return true
-  ctx.response.forbidden({ success: false, message: 'You are not allowed to change non-lecture templates.' })
-  return false
+/**
+ * Answers 403 unless the user may make this change; with a template id, a teacher may only change a template
+ * assigned to them (404 for any other, as they cannot see it).
+ */
+async function mayManageTemplates(ctx: HttpContext, action: 'create' | 'update' | 'delete', templateId?: number) {
+  if (!(await mayManageNonLecture(ctx.auth.user!, action))) {
+    ctx.response.forbidden({ success: false, message: 'You are not allowed to change non-lecture templates.' })
+    return false
+  }
+  if (templateId !== undefined && !(await maySeeNonLectureTemplate(ctx.auth.user!, templateId))) {
+    ctx.response.notFound({ success: false, message: 'Template not found' })
+    return false
+  }
+  return true
 }
 
 export default class NonLectureTemplatesController {
@@ -37,6 +47,12 @@ export default class NonLectureTemplatesController {
       const includeInactive = request.input('include_inactive', false)
 
       let query = NonLectureTemplate.query()
+
+      // a teacher sees only the templates assigned to them
+      const visibleIds = auth?.user ? await visibleNonLectureTemplateIds(auth.user) : null
+      if (visibleIds) {
+        query = query.whereIn('id', visibleIds.length ? visibleIds : [-1])
+      }
 
       if (!includeInactive) {
         query = query.where('is_active', true)
@@ -196,7 +212,10 @@ export default class NonLectureTemplatesController {
   /**
    * Get single template details
    */
-  async show({ params, response }: HttpContext) {
+  async show({ params, response, auth }: HttpContext) {
+    if (auth?.user && !(await maySeeNonLectureTemplate(auth.user, Number(params.id)))) {
+      return response.status(404).json({ success: false, message: 'Template not found' })
+    }
     try {
       const template = await NonLectureTemplate.query()
         .where('id', params.id)
@@ -227,7 +246,7 @@ export default class NonLectureTemplatesController {
    * Update template metadata and topic contents
    */
   async update(ctx: HttpContext) {
-    if (!(await mayManageTemplates(ctx, 'update'))) return
+    if (!(await mayManageTemplates(ctx, 'update', Number(ctx.params.id)))) return
     const { params, request, response } = ctx
     const trx = await db.transaction()
     try {
@@ -296,6 +315,17 @@ export default class NonLectureTemplatesController {
           .whereNotIn('id', incomingIds.length > 0 ? incomingIds : [-1])
           .delete()
 
+        const savedTopics = await NonLectureTemplateTopic.query({ client: trx }).where('template_id', template.id)
+        const rowCounts = await NonLecturePlanRow.query({ client: trx })
+          .whereIn(
+            'topic_id',
+            savedTopics.map((x) => x.id)
+          )
+          .groupBy('topic_id')
+          .select('topic_id')
+          .count('* as total')
+        const topicsWithRows = new Set(rowCounts.map((r) => Number(r.topicId)))
+
         let order = 1
         for (const t of topics) {
           if (!t.title && !t.name) continue
@@ -310,13 +340,14 @@ export default class NonLectureTemplatesController {
           }
 
           if (t.id) {
-            const existingTopic = await NonLectureTemplateTopic.find(t.id, { client: trx })
-            if (existingTopic && existingTopic.templateId === template.id) {
+            const existingTopic = savedTopics.find((x) => x.id === Number(t.id))
+            if (existingTopic) {
               // a topic with plan rows is as long as its rows add up to; the rows decide, not this form
-              const rowCount = await NonLecturePlanRow.query({ client: trx }).where('topic_id', existingTopic.id).count('* as total')
-              if (Number(rowCount[0].$extras.total) > 0) topicData.hours = Number(existingTopic.hours)
+              if (topicsWithRows.has(existingTopic.id)) topicData.hours = Number(existingTopic.hours)
+              existingTopic.useTransaction(trx)
               existingTopic.merge(topicData)
-              await existingTopic.save()
+              // only topics that changed are written
+              if (existingTopic.$isDirty) await existingTopic.save()
             }
           } else {
             await NonLectureTemplateTopic.create(topicData, { client: trx })
@@ -351,10 +382,48 @@ export default class NonLectureTemplatesController {
   }
 
   /**
+   * DELETE non-lecture-templates/:id/topics/:topicId
+   * Removes one topic with its plan rows (logs keep their hours but lose the topic). A handful of queries
+   * whatever the size of the plan, where saving the whole plan without it wrote every topic again.
+   */
+  async destroyTopic(ctx: HttpContext) {
+    if (!(await mayManageTemplates(ctx, 'update', Number(ctx.params.id)))) return
+    const { params, response, auth } = ctx
+    const template = await NonLectureTemplate.find(params.id)
+    if (!template || (template.schoolId && Number(template.schoolId) !== Number(auth.user!.school_id))) {
+      return response.notFound({ success: false, message: 'Template not found' })
+    }
+    const topic = await NonLectureTemplateTopic.query().where('id', params.topicId).where('template_id', template.id).first()
+    if (!topic) return response.notFound({ success: false, message: 'Topic not found' })
+
+    const trx = await db.transaction()
+    try {
+      await NonLectureTemplateTopic.query({ client: trx }).where('id', topic.id).delete()
+      // the topics after it move up one place
+      await trx
+        .from('non_lecture_template_topics')
+        .where('template_id', template.id)
+        .where('topic_order', '>', topic.topicOrder)
+        .decrement('topic_order', 1)
+      const total = await trx.from('non_lecture_template_topics').where('template_id', template.id).sum('hours as hours').first()
+      template.useTransaction(trx)
+      template.totalHours = Math.round(Number(total?.hours || 0) * 100) / 100
+      await template.save()
+      await trx.commit()
+    } catch (error: any) {
+      await trx.rollback()
+      return response.status(500).json({ success: false, message: 'Failed to remove the topic: ' + error.message })
+    }
+
+    await recalculateProgress(template.id)
+    return response.ok({ success: true, message: 'Topic removed' })
+  }
+
+  /**
    * Delete template
    */
   async destroy(ctx: HttpContext) {
-    if (!(await mayManageTemplates(ctx, 'delete'))) return
+    if (!(await mayManageTemplates(ctx, 'delete', Number(ctx.params.id)))) return
     const { params, response } = ctx
     try {
       const template = await NonLectureTemplate.findOrFail(params.id)
@@ -369,7 +438,8 @@ export default class NonLectureTemplatesController {
    * Assign teacher(s) to a non-lecture template
    */
   async assignTeachers(ctx: HttpContext) {
-    if (!(await mayManageTemplates(ctx, 'update'))) return
+    const wanted = Number(ctx.request.input('template_id') ?? ctx.request.input('templateId'))
+    if (!(await mayManageTemplates(ctx, 'update', wanted || undefined))) return
     const { request, response, auth } = ctx
     const trx = await db.transaction()
     try {
@@ -465,6 +535,7 @@ export default class NonLectureTemplatesController {
     const { params, response } = ctx
     try {
       const assignment = await NonLectureTeacherAssignment.findOrFail(params.id)
+      if (!(await mayManageTemplates(ctx, 'update', Number(assignment.templateId)))) return
       await assignment.delete()
       return response.status(200).json({ success: true, message: 'Teacher assignment removed successfully' })
     } catch (error: any) {
@@ -532,36 +603,102 @@ export default class NonLectureTemplatesController {
         })
         .orderBy('created_at', 'desc')
 
+      // A teacher named on a topic in the lesson plan is assigned to that plan too, even without "Assign Faculty".
+      // Such plans come back as an entry with a negative id (no assignment row behind it).
+      const assignedTemplateIds = new Set(assignments.map((a) => Number(a.templateId)))
+      const topicTemplates = await NonLectureTemplate.query()
+        .where('is_active', true)
+        .where((q) => q.where('school_id', Number(user.school_id)).orWhereNull('school_id'))
+        .if(academicSessionId, (q) => q.where((w) => w.where('academic_session_id', academicSessionId).orWhereNull('academic_session_id')))
+        .whereIn(
+          'id',
+          db.from('non_lecture_template_topics').whereRaw('JSON_CONTAINS(assigned_staff_ids, ?)', [JSON.stringify(Number(staffId))]).select('template_id')
+        )
+        .preload('department')
+        .preload('class')
+        .preload('topics', (tpQuery) => {
+          tpQuery.orderBy('topic_order', 'asc')
+          tpQuery.preload('rows', (rQuery) => rQuery.orderBy('row_order', 'asc'))
+        })
+      const fromTopics = topicTemplates.filter((t) => !assignedTemplateIds.has(t.id))
+      const topicLogs = fromTopics.length
+        ? await NonLectureLog.query()
+            .whereIn(
+              'template_id',
+              fromTopics.map((t) => t.id)
+            )
+            .where('staff_id', staffId)
+            .preload('topic')
+            .orderBy('date', 'desc')
+        : []
+
+      // A teacher sees the topics assigned to them, and topics assigned to no one
+      const isTeacher = [6, 10].includes(Number(user.role_id))
+      const mine = (topic: NonLectureTemplateTopic) =>
+        !isTeacher || !topic.assignedStaffIds?.length || topic.assignedStaffIds.map(Number).includes(Number(staffId))
+
+      const viewOf = (template: NonLectureTemplate | undefined, logs: NonLectureLog[]) => {
+        const topics = (template?.topics || []).filter(mine)
+        const loggedHours = logs.reduce((sum, l) => sum + Number(l.hoursSpent || 0), 0)
+        const totalTargetHours = Number(template?.totalHours || 0)
+        const coveredRowIds = [...new Set(logs.flatMap((l) => (l.rowIds || []).map(Number)))]
+        const allRows = topics.flatMap((tp) => tp.rows || [])
+        return {
+          template: template
+            ? {
+                ...template.toJSON(),
+                activity_type: template.activityType,
+                class_id: template.classId,
+                subject_id: template.subjectId,
+                total_hours: template.totalHours,
+                topics: topics.map((tp) => tp.toJSON()),
+              }
+            : undefined,
+          logged_hours: loggedHours,
+          target_hours: totalTargetHours,
+          completion_percentage: totalTargetHours > 0 ? Math.min(100, Math.round((loggedHours / totalTargetHours) * 100)) : 0,
+          logged_sessions_count: logs.length,
+          covered_row_ids: coveredRowIds,
+          rows_total: allRows.length,
+          rows_covered: allRows.filter((r) => coveredRowIds.includes(r.id)).length,
+        }
+      }
+
+      const extra = fromTopics.map((template) => {
+        const logs = topicLogs.filter((l) => l.templateId === template.id)
+        return {
+          id: -template.id,
+          template_id: template.id,
+          templateId: template.id,
+          staff_id: Number(staffId),
+          staffId: Number(staffId),
+          batch_name: 'All',
+          class_id: template.classId,
+          class: template.class ? template.class.toJSON() : null,
+          status: 'Active',
+          logs: logs.map((l) => l.toJSON()),
+          ...viewOf(template, logs),
+        }
+      })
+
       // Calculate progress and completed hours for each assignment
       const formatted = assignments.map((assign) => {
         const json = assign.toJSON()
         const myLogs = assign.logs || []
-        const loggedHours = myLogs.reduce((sum, l) => sum + Number(l.hoursSpent || 0), 0)
-        const totalTargetHours = Number(assign.template?.totalHours || 0)
-        const completionPercentage = totalTargetHours > 0 ? Math.min(100, Math.round((loggedHours / totalTargetHours) * 100)) : 0
-        // syllabus rows this teacher/batch has already covered (so the log dialog can show them as done)
-        const coveredRowIds = [...new Set(myLogs.flatMap((l) => (l.rowIds || []).map(Number)))]
-        const allRows = (assign.template?.topics || []).flatMap((tp) => tp.rows || [])
 
         return {
           ...json,
+          ...viewOf(assign.template, myLogs),
           template_id: assign.templateId || assign.template?.id,
           templateId: assign.templateId || assign.template?.id,
           staff_id: assign.staffId,
           staffId: assign.staffId,
           batch_name: assign.batchName,
           class_id: assign.classId,
-          logged_hours: loggedHours,
-          target_hours: totalTargetHours,
-          completion_percentage: completionPercentage,
-          logged_sessions_count: myLogs.length,
-          covered_row_ids: coveredRowIds,
-          rows_total: allRows.length,
-          rows_covered: allRows.filter((r) => coveredRowIds.includes(r.id)).length,
         }
       })
 
-      return response.status(200).json({ success: true, data: formatted })
+      return response.status(200).json({ success: true, data: [...formatted, ...extra] })
     } catch (error: any) {
       console.error('NonLectureTemplatesController.getMyAssignedSessions error:', error)
       return response.status(500).json({ success: false, message: 'Failed to fetch teacher sessions: ' + error.message })
@@ -650,7 +787,9 @@ export default class NonLectureTemplatesController {
         if (
           [6, 10].includes(Number(user.role_id)) &&
           topic.assignedStaffIds.length > 0 &&
-          !topic.assignedStaffIds.map(Number).includes(Number(staffId))
+          !topic.assignedStaffIds.map(Number).includes(Number(staffId)) &&
+          // a proxy teacher covers the period for its own teacher
+          !(await isProxyFor(Number(staffId), Number(body.periods_config_id || body.periodsConfigId), finalDate))
         ) {
           return response.forbidden({ success: false, message: 'This topic is assigned to another teacher.' })
         }
@@ -693,9 +832,9 @@ export default class NonLectureTemplatesController {
         }
       }
 
-      const assignmentIdInput = body.assignment_id || body.assignmentId
+      const assignmentIdInput = Number(body.assignment_id || body.assignmentId) || 0
       let assignmentId: number | null = null
-      if (assignmentIdInput) {
+      if (assignmentIdInput > 0) {
         const assignment = await NonLectureTeacherAssignment.query()
           .where('id', Number(assignmentIdInput))
           .where('template_id', template.id)

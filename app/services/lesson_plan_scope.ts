@@ -1,4 +1,5 @@
 import db from '@adonisjs/lucid/services/db'
+import { proxySubjectFor } from '#services/timetable_proxy'
 
 /**
  * A syllabus (lesson plan) belongs to one subject in one academic session. Subjects are shared by all
@@ -6,8 +7,12 @@ import db from '@adonisjs/lucid/services/db'
  * and its own progress. These helpers keep a lecture log on the plan of the session it was taught in.
  */
 
-/** Subject and session of a timetable period, taken from its subject assignment and its timetable. */
-export async function lessonPlanTargetForPeriod(periodsConfigId: number) {
+/**
+ * Subject and session of a timetable period, taken from its subject assignment and its timetable. When
+ * `cover` names a proxy teacher of that period on that date, the subject is the one the proxy was given
+ * (it may differ from the period's own).
+ */
+export async function lessonPlanTargetForPeriod(periodsConfigId: number, cover?: { staffId?: number | null; date?: string | null }) {
   if (!periodsConfigId) return null
   const row = await db
     .from('periods_config as pc')
@@ -18,9 +23,10 @@ export async function lessonPlanTargetForPeriod(periodsConfigId: number) {
     .select('stc.academic_year', 'sdm.subject_id')
     .first()
   if (!row) return null
+  const proxySubject = cover?.staffId && cover.date ? await proxySubjectFor(cover.staffId, periodsConfigId, cover.date) : null
   return {
     academicYear: Number(row.academic_year),
-    subjectId: row.subject_id ? Number(row.subject_id) : null,
+    subjectId: proxySubject ? proxySubject.subjectId : row.subject_id ? Number(row.subject_id) : null,
   }
 }
 

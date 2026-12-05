@@ -21,6 +21,8 @@ const bodyParserConfig = defineConfig({
    */
   json: {
     convertEmptyStringsToNull: true,
+    // saving a long non-lecture lesson plan sends every row: the 1mb default is too small
+    limit: '10mb',
     types: [
       'application/json',
       'application/json-patch+json',
